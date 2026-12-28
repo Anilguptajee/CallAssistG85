@@ -29,8 +29,8 @@ class PrefsStore(context: Context) {
             webAssistantLink = prefs.getString(KEY_WEB_LINK, "") ?: "",
             geminiApiKey = prefs.getString(KEY_GEMINI_KEY, "") ?: "",
             geminiModel = prefs.getString(KEY_GEMINI_MODEL, "") ?: "",
-            backendBaseUrl = prefs.getString(KEY_BACKEND_URL, "") ?: "",
-            virtualForwardNumber = prefs.getString(KEY_VIRTUAL_NUM, "") ?: "",
+            backendBaseUrl = prefs.getString(KEY_BACKEND_URL, DEFAULT_BACKEND_URL) ?: DEFAULT_BACKEND_URL,
+            virtualForwardNumber = prefs.getString(KEY_VIRTUAL_NUM, "08040270527") ?: "08040270527",
             smsCooldownMinutes = prefs.getInt(KEY_SMS_COOLDOWN, 10),
             voiceAutoSpeak = prefs.getBoolean(KEY_AUTO_SPEAK, true)
         )
@@ -98,6 +98,16 @@ class PrefsStore(context: Context) {
         saveCallRecords(emptyList())
     }
 
+    fun mergeCallRecords(incoming: List<CallRecord>): Int {
+        val existing = loadCallRecords()
+        val existingIds = existing.map { it.id }.toSet()
+        val newOnes = incoming.filterNot { it.id in existingIds }
+        if (newOnes.isEmpty()) return 0
+        val merged = (newOnes + existing).sortedByDescending { it.timestampMillis }.take(100)
+        saveCallRecords(merged)
+        return newOnes.size
+    }
+
     private fun saveCallRecords(records: List<CallRecord>) {
         val arr = JSONArray()
         records.forEach { rec ->
@@ -139,6 +149,7 @@ class PrefsStore(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "call_assist_g85_prefs"
+        private const val DEFAULT_BACKEND_URL = "https://callassist-g85-backend.onrender.com"
         private const val KEY_ENABLED = "assistant_enabled"
         private const val KEY_AUTO_SMS = "auto_sms_enabled"
         private const val KEY_OWNER_NAME = "owner_name"
