@@ -191,16 +191,71 @@ def save_call_entry(
     return entry
 
 
-async def list_gemini_models() -> List[dict]:
+async def list_gemini_models(api_version: str = "v1beta") -> List[dict]:
     if not GEMINI_API_KEY:
         return []
-    url = "https://generativelanguage.googleapis.com/v1beta/models"
+    url = f"https://generativelanguage.googleapis.com/{api_version}/models"
     async with httpx.AsyncClient(timeout=15.0) as client:
         resp = await client.get(url, headers={"x-goog-api-key": GEMINI_API_KEY})
         if resp.status_code != 200:
-            log.warning("Model list failed HTTP %s: %s", resp.status_code, resp.text[:200])
+            log.warning("%s model list failed HTTP %s: %s", api_version, resp.status_code, resp.text[:200])
             return []
         return resp.json().get("models") or []
+
+
+async def resolve_live_model_candidates() -> List[str]:
+    if CONFIGURED_LIVE_MODEL:
+        return [CONFIGURED_LIVE_MODEL]
+    if _CACHED_LIVE_MODEL:
+        return [_CACHED_LIVE_MODEL]
+
+    discovered: List[str] = []
+    for ver in ("v1beta", "v1alpha"):
+        try:
+            models = await list_gemini_models(ver)
+            for m in models:
+                methods = [str(x).lower() for x in (m.get("supportedGenerationMethods") or [])]
+                name = str(m.get("name", "")).removeprefix("models/")
+                low = name.lower()
+                if (
+                    "bidigeneratecontent" in methods
+                    or ("live" in low and "embedding" not in low)
+                    or "native-audio" in low
+                ):
+                    if name not in discovered:
+                        discovered.append(name)
+        except Exception as exc:
+            log.warning("Live model discovery (%s) error: %s", ver, exc)
+
+    # Known Gemini Live fallbacks in case list endpoints omit live-only models
+    for fb in (
+        "gemini-live-1",
+        "gemini-3.8-live",
+        "gemini-2.5-flash-native-audio-preview-12-2025",
+        "gemini-2.5-flash-native-audio-preview-09-2025",
+        "gemini-2.0-flash-live-001",
+    ):
+        if fb not in discovered:
+            discovered.append(fb)
+
+    log.info("Gemini Live candidates: %s", discovered)
+    return discovered
+
+
+@app.get("/api/models")
+async def debug_models():
+    """Lists available Gemini model names & methods (never returns API key)."""
+    out = {}
+    for ver in ("v1beta", "v1alpha"):
+        models = await list_gemini_models(ver)
+        out[ver] = [
+            {
+                "name": str(m.get("name", "")).removeprefix("models/"),
+                "methods": m.get("supportedGenerationMethods") or [],
+            }
+            for m in models
+        ]
+    return out
 
 
 async def resolve_text_model() -> Optional[str]:
@@ -426,10 +481,10 @@ async def list_logs(x_admin_token: Optional[str] = Header(default=None)):
 # ---------------------------------------------------------------------------
 # Exotel Voicebot / Stream <-> Gemini Live API Bidirectional WebSocket Bridge
 # ---------------------------------------------------------------------------
-async def _open_gemini_live_ws(live_model: str):
+async def _open_gemini_live_ws(api_ver: str = "v1beta"):
     base_ws = (
-        "wss://generativelanguage.googleapis.com/ws/"
-        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+        f"wss://generativelanguage.googleapis.com/ws/"
+        f"google.ai.generativelanguage.{api_ver}.GenerativeService.BidiGenerateContent"
     )
     # Try header auth first (best for AQ. auth keys), fallback to query param
     try:
@@ -484,39 +539,60 @@ async def exotel_voicebot_ws(ws: WebSocket):
         ACTIVE_CALLS = max(0, ACTIVE_CALLS - 1)
         return
 
-    live_model = await resolve_live_model()
-    if not live_model:
+    global _CACHED_LIVE_MODEL
+    candidates = await resolve_live_model_candidates()
+    if not candidates:
         log.error("No Gemini Live model available for this API key.")
         await ws.close(code=1011, reason="No Gemini Live model available")
         ACTIVE_CALLS = max(0, ACTIVE_CALLS - 1)
         return
 
     try:
-        gemini_ws = await _open_gemini_live_ws(live_model)
-
-        setup_msg = {
-            "setup": {
-                "model": f"models/{live_model}",
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": {
-                        "voiceConfig": {
-                            "prebuiltVoiceConfig": {
-                                "voiceName": GEMINI_VOICE_NAME,
-                            }
+        chosen_model = None
+        for candidate in candidates:
+            for api_ver in ("v1beta", "v1alpha"):
+                try:
+                    ws_try = await _open_gemini_live_ws(api_ver)
+                    setup_msg = {
+                        "setup": {
+                            "model": f"models/{candidate}",
+                            "generationConfig": {
+                                "responseModalities": ["AUDIO"],
+                                "speechConfig": {
+                                    "voiceConfig": {
+                                        "prebuiltVoiceConfig": {
+                                            "voiceName": GEMINI_VOICE_NAME,
+                                        }
+                                    }
+                                },
+                            },
+                            "systemInstruction": {
+                                "parts": [{"text": build_system_prompt()}],
+                            },
+                            "inputAudioTranscription": {},
+                            "outputAudioTranscription": {},
                         }
-                    },
-                },
-                "systemInstruction": {
-                    "parts": [{"text": build_system_prompt()}],
-                },
-                "inputAudioTranscription": {},
-                "outputAudioTranscription": {},
-            }
-        }
-        await gemini_ws.send(json.dumps(setup_msg))
-        setup_reply = await asyncio.wait_for(gemini_ws.recv(), timeout=15.0)
-        log.info("Gemini Live setup reply: %s", str(setup_reply)[:160])
+                    }
+                    await ws_try.send(json.dumps(setup_msg))
+                    setup_reply = await asyncio.wait_for(ws_try.recv(), timeout=8.0)
+                    reply_str = str(setup_reply)
+                    log.info("Gemini setup (%s/%s): %s", api_ver, candidate, reply_str[:220])
+                    if "setupComplete" in reply_str:
+                        gemini_ws = ws_try
+                        chosen_model = candidate
+                        _CACHED_LIVE_MODEL = candidate
+                        break
+                    await ws_try.close()
+                except Exception as try_exc:
+                    log.warning("Gemini Live try failed (%s/%s): %s", api_ver, candidate, str(try_exc)[:180])
+            if gemini_ws is not None:
+                break
+
+        if gemini_ws is None:
+            log.error("All Gemini Live model candidates failed!")
+            await ws.close(code=1011, reason="Gemini Live handshake failed")
+            return
+        log.info("Gemini Live ACTIVE with model: %s", chosen_model)
 
         # Prompt Gemini to greet the caller immediately in Hindi/Hinglish
         greeting_trigger = {
