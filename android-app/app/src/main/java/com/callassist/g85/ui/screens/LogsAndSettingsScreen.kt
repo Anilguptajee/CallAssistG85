@@ -41,7 +41,10 @@ fun LogsAndSettingsScreen(
     records: List<CallRecord>,
     geminiTestStatus: String?,
     isTestingGemini: Boolean,
+    cloudSyncStatus: String?,
+    isCloudSyncing: Boolean,
     onTestGemini: () -> Unit,
+    onSyncLiveCalls: () -> Unit,
     onUpdateConfig: ((AssistantConfig) -> AssistantConfig) -> Unit,
     onDeleteRecord: (String) -> Unit,
     onClearAll: () -> Unit
@@ -109,11 +112,29 @@ fun LogsAndSettingsScreen(
                     OutlinedTextField(
                         value = config.backendBaseUrl,
                         onValueChange = { v -> onUpdateConfig { it.copy(backendBaseUrl = v) } },
-                        label = { Text("Backend Server URL (future live calls)") },
-                        placeholder = { Text("https://aapka-assist.onrender.com") },
+                        label = { Text("Backend Server URL (Live Exotel AI)") },
+                        placeholder = { Text("https://callassist-g85-backend.onrender.com") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Button(
+                        onClick = onSyncLiveCalls,
+                        enabled = !isCloudSyncing && config.backendBaseUrl.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isCloudSyncing) "Syncing..." else "Sync Live Exotel Calls")
+                    }
+                    if (!cloudSyncStatus.isNullOrBlank()) {
+                        Text(
+                            text = cloudSyncStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (cloudSyncStatus.startsWith("SUCCESS")) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                    }
                 }
             }
         }

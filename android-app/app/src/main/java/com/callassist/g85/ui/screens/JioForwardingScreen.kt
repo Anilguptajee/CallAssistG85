@@ -36,7 +36,8 @@ fun JioForwardingScreen(
     onUpdateVirtualNumber: (String) -> Unit
 ) {
     val context = LocalContext.current
-    val cleanNumber = config.virtualForwardNumber.filter { it.isDigit() }.take(10)
+    val cleanNumber = config.virtualForwardNumber.filter { it.isDigit() || it == '+' }.take(13)
+    val digitsOnlyCount = cleanNumber.count { it.isDigit() }
 
     val actions = listOf(
         ForwardingAction(
@@ -89,9 +90,12 @@ fun JioForwardingScreen(
 
         OutlinedTextField(
             value = config.virtualForwardNumber,
-            onValueChange = { onUpdateVirtualNumber(it.filter { ch -> ch.isDigit() }.take(10)) },
-            label = { Text("Forwarding Number (10 digit)") },
-            placeholder = { Text("e.g. 9876543210") },
+            onValueChange = { raw ->
+                val filtered = raw.filterIndexed { idx, ch -> ch.isDigit() || (ch == '+' && idx == 0) }.take(13)
+                onUpdateVirtualNumber(filtered)
+            },
+            label = { Text("Forwarding Number (10/11-digit, e.g. 08040270527)") },
+            placeholder = { Text("e.g. 08040270527") },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
@@ -112,7 +116,7 @@ fun JioForwardingScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = { openDialer(context, "${action.codePrefix}$cleanNumber") },
-                            enabled = cleanNumber.length == 10,
+                            enabled = digitsOnlyCount >= 10,
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Dial Activate")

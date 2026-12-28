@@ -32,6 +32,9 @@ import com.callassist.g85.data.AssistantMode
 fun InstructionsScreen(
     config: AssistantConfig,
     smsPermissionGranted: Boolean,
+    pushInstructionStatus: String?,
+    isPushingInstructions: Boolean,
+    onPushInstructions: () -> Unit,
     onUpdateConfig: ((AssistantConfig) -> AssistantConfig) -> Unit,
     onSelectMode: (AssistantMode) -> Unit,
     onRequestSmsPermission: () -> Unit
@@ -118,6 +121,26 @@ fun InstructionsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Button(
+                    onClick = onPushInstructions,
+                    enabled = !isPushingInstructions && config.backendBaseUrl.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        if (isPushingInstructions) "Updating Live AI..." else "Push to Live Exotel AI Call"
+                    )
+                }
+                if (!pushInstructionStatus.isNullOrBlank()) {
+                    Text(
+                        text = pushInstructionStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (pushInstructionStatus.startsWith("SUCCESS")) {
+                            MaterialTheme.colorScheme.secondary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
+                    )
+                }
             }
         }
 
