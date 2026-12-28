@@ -21,6 +21,7 @@ import logging
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import List, Optional
 
@@ -168,6 +169,18 @@ def local_hinglish_reply(message: str, turn_count: int) -> str:
     )
 
 
+def append_transcript_chunk(transcript_lines: List[str], speaker: str, chunk: str) -> None:
+    """Merge streaming word chunks from the same speaker into readable sentences."""
+    clean = " ".join(chunk.split())
+    if not clean:
+        return
+    prefix = f"{speaker}: "
+    if transcript_lines and transcript_lines[-1].startswith(prefix):
+        transcript_lines[-1] = f"{transcript_lines[-1]} {clean}"
+    else:
+        transcript_lines.append(f"{prefix}{clean}")
+
+
 def save_call_entry(
     caller_name: str,
     caller_phone: str,
@@ -176,8 +189,10 @@ def save_call_entry(
 ) -> dict:
     caller_only = [ln.split(":", 1)[1].strip() for ln in transcript_lines if ln.startswith("Caller:")]
     raw_summary = " | ".join(x for x in caller_only if x) or "Call connected (no speech transcribed)."
-    urgent = is_urgent_text(raw_summary) or is_urgent_text("\n".join(transcript_lines))
+    # Only evaluate urgency from what the CALLER actually said (avoid AI asking "Kya yeh urgent hai?")
+    urgent = is_urgent_text(raw_summary)
     entry = {
+        "id": str(uuid.uuid4()),
         "caller_name": caller_name.strip() or caller_phone or "Caller",
         "caller_phone": caller_phone.strip(),
         "source": source,
@@ -227,16 +242,18 @@ async def resolve_live_model_candidates() -> List[str]:
         except Exception as exc:
             log.warning("Live model discovery (%s) error: %s", ver, exc)
 
-    # Known Gemini Live fallbacks in case list endpoints omit live-only models
-    for fb in (
+    # Proven working Live model first for sub-second connection
+    preferred_live = [
         "gemini-live-1",
         "gemini-3.8-live",
         "gemini-2.5-flash-native-audio-preview-12-2025",
         "gemini-2.5-flash-native-audio-preview-09-2025",
         "gemini-2.0-flash-live-001",
-    ):
-        if fb not in discovered:
-            discovered.append(fb)
+    ]
+    for fb in reversed(preferred_live):
+        if fb in discovered:
+            discovered.remove(fb)
+        discovered.insert(0, fb)
 
     log.info("Gemini Live candidates: %s", discovered)
     return discovered
@@ -697,11 +714,11 @@ async def exotel_voicebot_ws(ws: WebSocket):
 
                     in_tr = sc.get("inputTranscription") or {}
                     if in_tr.get("text"):
-                        transcript_lines.append(f"Caller: {in_tr['text'].strip()}")
+                        append_transcript_chunk(transcript_lines, "Caller", in_tr["text"])
 
                     out_tr = sc.get("outputTranscription") or {}
                     if out_tr.get("text"):
-                        transcript_lines.append(f"AI: {out_tr['text'].strip()}")
+                        append_transcript_chunk(transcript_lines, "AI", out_tr["text"])
 
                     model_turn = sc.get("modelTurn") or {}
                     for part in model_turn.get("parts") or []:
