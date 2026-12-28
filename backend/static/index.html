@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CallAssist G85 — AI Assistant</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #f3f6fa; color: #16202a; display: flex; flex-direction: column; height: 100vh; }
+    header { background: #0f4c81; color: #fff; padding: 14px 16px; }
+    header h1 { margin: 0; font-size: 1.05rem; }
+    header p { margin: 2px 0 0; font-size: 0.8rem; opacity: 0.9; }
+    .meta { display: flex; gap: 8px; padding: 10px 12px; background: #fff; border-bottom: 1px solid #e2e8f0; }
+    .meta input { flex: 1; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 0.9rem; }
+    #chat { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .bubble { max-width: 82%; padding: 10px 12px; border-radius: 12px; font-size: 0.93rem; line-height: 1.4; }
+    .ai { align-self: flex-start; background: #e6eef7; color: #0b2540; }
+    .caller { align-self: flex-end; background: #0f4c81; color: #fff; }
+    .bar { display: flex; gap: 6px; padding: 10px 12px; background: #fff; border-top: 1px solid #e2e8f0; }
+    .bar input { flex: 1; padding: 10px; border: 1px solid #cbd5e1; border-radius: 10px; font-size: 0.95rem; }
+    button { border: none; border-radius: 10px; padding: 10px 14px; font-weight: 600; cursor: pointer; background: #0f4c81; color: #fff; }
+    button.mic { background: #00897b; }
+    button.save { background: #ef6c00; width: 100%; border-radius: 0; padding: 10px; font-size: 0.9rem; }
+    #status { font-size: 0.78rem; color: #475569; padding: 4px 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 id="title">CallAssist G85</h1>
+    <p>Busy/Unreachable Call Assistant • Hindi / Hinglish</p>
+  </header>
+
+  <div class="meta">
+    <input id="callerName" placeholder="Aapka naam (optional)" />
+    <input id="callerPhone" placeholder="Phone number (optional)" />
+  </div>
+
+  <div id="chat"></div>
+  <div id="status"></div>
+
+  <button class="save" onclick="saveMessage()">Message Submit Karein</button>
+
+  <div class="bar">
+    <button class="mic" onclick="startVoice()" title="Bolkar batayein">Mic</button>
+    <input id="msgInput" placeholder="Apna message likhein..." onkeydown="if(event.key==='Enter') sendMsg()" />
+    <button onclick="sendMsg()">Send</button>
+  </div>
+
+  <script>
+    const history = [];
+    const chatEl = document.getElementById("chat");
+    const statusEl = document.getElementById("status");
+
+    function addBubble(role, text) {
+      const div = document.createElement("div");
+      div.className = "bubble " + (role === "caller" ? "caller" : "ai");
+      div.textContent = text;
+      chatEl.appendChild(div);
+      chatEl.scrollTop = chatEl.scrollHeight;
+    }
+
+    function speak(text) {
+      if (!("speechSynthesis" in window)) return;
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "hi-IN";
+      window.speechSynthesis.speak(u);
+    }
+
+    async function init() {
+      try {
+        const res = await fetch("/api/config");
+        const cfg = await res.json();
+        document.getElementById("title").textContent = cfg.owner_name + " — AI Call Assistant";
+        addBubble("assistant", cfg.greeting);
+        history.push({ role: "assistant", text: cfg.greeting });
+      } catch {
+        const g = "Namaste! Apna naam aur message yahan chhod dein.";
+        addBubble("assistant", g);
+        history.push({ role: "assistant", text: g });
+      }
+    }
+
+    async function sendMsg(overrideText) {
+      const input = document.getElementById("msgInput");
+      const text = (overrideText ?? input.value).trim();
+      if (!text) return;
+      if (!overrideText) input.value = "";
+
+      addBubble("caller", text);
+      statusEl.textContent = "AI jawab bana raha hai...";
+
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          caller_name: document.getElementById("callerName").value || "Caller",
+          caller_phone: document.getElementById("callerPhone").value || "",
+          message: text,
+          history: history.slice(-8)
+        })
+      });
+
+      const data = await res.json();
+      history.push({ role: "caller", text });
+      history.push({ role: "assistant", text: data.reply });
+      addBubble("assistant", data.reply);
+      speak(data.reply);
+      statusEl.textContent = data.urgent ? "Marked as URGENT" : "";
+    }
+
+    function startVoice() {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        statusEl.textContent = "Voice is browser me support nahi hai, type karein.";
+        return;
+      }
+      const rec = new SR();
+      rec.lang = "hi-IN";
+      statusEl.textContent = "Sun raha hu... boliye.";
+      rec.onresult = (e) => {
+        const spoken = e.results[0][0].transcript;
+        statusEl.textContent = "";
+        sendMsg(spoken);
+      };
+      rec.onerror = () => { statusEl.textContent = "Awaaz clear nahi hui, dobara try karein."; };
+      rec.start();
+    }
+
+    async function saveMessage() {
+      const res = await fetch("/api/logs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          caller_name: document.getElementById("callerName").value || "Caller",
+          caller_phone: document.getElementById("callerPhone").value || "",
+          history
+        })
+      });
+      if (res.ok) {
+        statusEl.textContent = "Aapka message safely save ho gaya! Dhanyawad.";
+      }
+    }
+
+    init();
+  </script>
+</body>
+</html>
