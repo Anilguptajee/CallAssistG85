@@ -92,6 +92,10 @@ fun MainScreen(
     val simulator by viewModel.simulator.collectAsState()
     val geminiTestStatus by viewModel.geminiTestStatus.collectAsState()
     val isTestingGemini by viewModel.isTestingGemini.collectAsState()
+    val cloudSyncStatus by viewModel.cloudSyncStatus.collectAsState()
+    val isCloudSyncing by viewModel.isCloudSyncing.collectAsState()
+    val pushInstructionStatus by viewModel.pushInstructionStatus.collectAsState()
+    val isPushingInstructions by viewModel.isPushingInstructions.collectAsState()
 
     LaunchedEffect(activeTab) {
         if (activeTab == AppTab.HOME || activeTab == AppTab.LOGS) {
@@ -142,6 +146,9 @@ fun MainScreen(
                 AppTab.INSTRUCT -> InstructionsScreen(
                     config = config,
                     smsPermissionGranted = smsPermissionGranted,
+                    pushInstructionStatus = pushInstructionStatus,
+                    isPushingInstructions = isPushingInstructions,
+                    onPushInstructions = { viewModel.pushInstructionsToLiveServer() },
                     onUpdateConfig = { transform -> viewModel.updateConfig(transform) },
                     onSelectMode = { mode -> viewModel.selectMode(mode) },
                     onRequestSmsPermission = {
@@ -177,7 +184,10 @@ fun MainScreen(
                     records = records,
                     geminiTestStatus = geminiTestStatus,
                     isTestingGemini = isTestingGemini,
+                    cloudSyncStatus = cloudSyncStatus,
+                    isCloudSyncing = isCloudSyncing,
                     onTestGemini = { viewModel.testGeminiKey() },
+                    onSyncLiveCalls = { viewModel.syncLiveCalls() },
                     onUpdateConfig = { transform -> viewModel.updateConfig(transform) },
                     onDeleteRecord = { id -> viewModel.deleteRecord(id) },
                     onClearAll = { viewModel.clearAllRecords() }

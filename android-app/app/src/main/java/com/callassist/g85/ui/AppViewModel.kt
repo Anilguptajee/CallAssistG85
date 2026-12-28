@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.callassist.g85.data.AssistantConfig
 import com.callassist.g85.data.AssistantEngine
 import com.callassist.g85.data.AssistantMode
+import com.callassist.g85.data.BackendSyncHelper
 import com.callassist.g85.data.CallRecord
 import com.callassist.g85.data.CallSource
 import com.callassist.g85.data.ChatMessage
@@ -45,8 +46,61 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _isTestingGemini = MutableStateFlow(false)
     val isTestingGemini: StateFlow<Boolean> = _isTestingGemini.asStateFlow()
 
+    private val _cloudSyncStatus = MutableStateFlow<String?>(null)
+    val cloudSyncStatus: StateFlow<String?> = _cloudSyncStatus.asStateFlow()
+
+    private val _isCloudSyncing = MutableStateFlow(false)
+    val isCloudSyncing: StateFlow<Boolean> = _isCloudSyncing.asStateFlow()
+
+    private val _pushInstructionStatus = MutableStateFlow<String?>(null)
+    val pushInstructionStatus: StateFlow<String?> = _pushInstructionStatus.asStateFlow()
+
+    private val _isPushingInstructions = MutableStateFlow(false)
+    val isPushingInstructions: StateFlow<Boolean> = _isPushingInstructions.asStateFlow()
+
     init {
         resetSimulator()
+    }
+
+    fun syncLiveCalls() {
+        if (_isCloudSyncing.value) return
+        _isCloudSyncing.value = true
+        _cloudSyncStatus.value = "Live Exotel calls sync ho rahi hain..."
+        viewModelScope.launch {
+            val res = BackendSyncHelper.fetchLiveLogs(_config.value.backendBaseUrl)
+            _isCloudSyncing.value = false
+            if (res.ok) {
+                val added = store.mergeCallRecords(res.records)
+                _records.value = store.loadCallRecords()
+                _cloudSyncStatus.value = if (added > 0) {
+                    "SUCCESS: $added nayi live call(s) Inbox me jud gayi!"
+                } else {
+                    "SUCCESS: Inbox up-to-date hai (${res.records.size} server log)."
+                }
+                if (added > 0) {
+                    val newest = res.records.first()
+                    NotificationHelper.showCallAlert(
+                        context = getApplication(),
+                        title = "$added New Live AI Call(s)",
+                        body = "${newest.callerName}: ${newest.summary}",
+                        urgent = newest.isUrgent
+                    )
+                }
+            } else {
+                _cloudSyncStatus.value = "ERROR: ${res.message}"
+            }
+        }
+    }
+
+    fun pushInstructionsToLiveServer() {
+        if (_isPushingInstructions.value) return
+        _isPushingInstructions.value = true
+        _pushInstructionStatus.value = "Live AI server update ho raha hai..."
+        viewModelScope.launch {
+            val res = BackendSyncHelper.pushInstructions(_config.value.backendBaseUrl, _config.value)
+            _isPushingInstructions.value = false
+            _pushInstructionStatus.value = if (res.ok) res.message else "ERROR: ${res.message}"
+        }
     }
 
     fun testGeminiKey() {
