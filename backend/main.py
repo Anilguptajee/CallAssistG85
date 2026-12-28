@@ -1,41 +1,60 @@
 """
-CallAssist G85 — Optional FREE Backend & Caller Web AI Assistant
+CallAssist G85 — Live Voice AI Backend (Exotel Voicebot <-> Gemini Live API)
 
-What this provides:
-1. /assist       -> Mobile-friendly Hindi/Hinglish Caller Voice & Chat web page
-                    (put this URL inside Moto G85 app's Auto-SMS template -> ₹0 cost!)
-2. /api/chat     -> Talks to caller using Gemini Free Tier (or local Hinglish fallback)
-3. /api/logs     -> Fetch saved call summaries from callers
-4. /webhooks/*   -> Placeholder hooks for future Exotel / Twilio live virtual number integration
+Endpoints:
+1. WS  /ws/exotel         -> Exotel Voicebot / Stream bidirectional audio bridge to Gemini Live API
+                             Supports ?sample-rate=8000 (default) or ?sample-rate=16000
+2. GET /assist            -> Free browser-based Hindi/Hinglish Caller Web UI (for Auto-SMS link)
+3. POST /api/chat         -> Text chat endpoint (Gemini Flash auto-detect + Hinglish fallback)
+4. GET/POST /api/logs     -> View or save call summaries, transcripts, and URGENT flags
+5. GET/POST /api/instructions -> Read or update live owner name/language/instructions
+6. GET /health            -> Diagnostics (shows detected models & active calls)
 """
 
 from __future__ import annotations
 
+import array
+import asyncio
+import base64
+import json
+import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import List, Optional
 
 import httpx
+import websockets
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 load_dotenv()
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("callassist")
+
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-OWNER_NAME = os.getenv("OWNER_NAME", "Owner").strip() or "Owner"
-ASSISTANT_LANGUAGE = os.getenv("ASSISTANT_LANGUAGE", "hinglish").strip().lower()
-OWNER_INSTRUCTION = os.getenv(
-    "OWNER_INSTRUCTION",
-    "Main abhi busy/unreachable hu. Caller se naam, message aur callback time pooch lo.",
-).strip()
+CONFIGURED_TEXT_MODEL = os.getenv("GEMINI_MODEL", "").strip().removeprefix("models/")
+CONFIGURED_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "").strip().removeprefix("models/")
+GEMINI_VOICE_NAME = os.getenv("GEMINI_VOICE_NAME", "Aoede").strip() or "Aoede"
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
+
+RUNTIME_CONFIG = {
+    "owner_name": os.getenv("OWNER_NAME", "Anil").strip() or "Anil",
+    "language": os.getenv("ASSISTANT_LANGUAGE", "hinglish").strip().lower(),
+    "instruction": os.getenv(
+        "OWNER_INSTRUCTION",
+        "Main abhi kaam me busy hu. Caller se namaste bol kar unka naam, call karne ka karan, "
+        "aur ye zaroori hai ya nahi pooch lo. Bata do ki main thodi der me call back karunga.",
+    ).strip(),
+}
 
 URGENT_KEYWORDS = (
     "urgent", "emergency", "hospital", "doctor", "accident", "police",
@@ -43,14 +62,213 @@ URGENT_KEYWORDS = (
     "अर्जेंट", "इमरजेंसी", "जल्दी", "जरूरी", "अस्पताल", "तुरंत",
 )
 
-app = FastAPI(title="CallAssist G85 Free Backend", version="1.0.0")
+app = FastAPI(title="CallAssist G85 Live Voice Backend", version="2.0.0")
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-# Simple in-memory log store (for free demo; use SQLite/Supabase for persistence)
 CALL_LOGS: List[dict] = []
+ACTIVE_CALLS = 0
+_CACHED_TEXT_MODEL: Optional[str] = None
+_CACHED_LIVE_MODEL: Optional[str] = None
 
 
+# ---------------------------------------------------------------------------
+# Pure-Python 16-bit Little-Endian Mono PCM Resampler (no numpy/C deps!)
+# ---------------------------------------------------------------------------
+def resample_pcm16le(pcm_bytes: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Linear-interpolation resampler for 16-bit signed LE mono PCM."""
+    if not pcm_bytes or src_rate == dst_rate or src_rate <= 0 or dst_rate <= 0:
+        return pcm_bytes
+
+    # Ensure even byte length (whole int16 samples)
+    trimmed = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    if trimmed < 2:
+        return b""
+
+    src = array.array("h")
+    src.frombytes(pcm_bytes[:trimmed])
+    if sys.byteorder != "little":
+        src.byteswap()
+
+    n_src = len(src)
+    if n_src == 1:
+        out = array.array("h", [src[0]])
+        if sys.byteorder != "little":
+            out.byteswap()
+        return out.tobytes()
+
+    n_dst = max(1, int(round(n_src * dst_rate / src_rate)))
+    ratio = (n_src - 1) / max(1, n_dst - 1)
+    dst = array.array("h", [0] * n_dst)
+
+    for i in range(n_dst):
+        pos = i * ratio
+        idx = int(pos)
+        frac = pos - idx
+        s0 = src[idx]
+        s1 = src[idx + 1] if idx + 1 < n_src else s0
+        val = int(s0 + (s1 - s0) * frac)
+        if val > 32767:
+            val = 32767
+        elif val < -32768:
+            val = -32768
+        dst[i] = val
+
+    if sys.byteorder != "little":
+        dst.byteswap()
+    return dst.tobytes()
+
+
+# ---------------------------------------------------------------------------
+# Helpers & Model Auto-Discovery (works with AQ. & AIza Gemini keys)
+# ---------------------------------------------------------------------------
+def is_urgent_text(text: str) -> bool:
+    lower = text.lower()
+    return any(k in lower for k in URGENT_KEYWORDS)
+
+
+def build_system_prompt() -> str:
+    owner = RUNTIME_CONFIG["owner_name"]
+    lang = RUNTIME_CONFIG["language"]
+    instruction = RUNTIME_CONFIG["instruction"]
+
+    lang_rule = {
+        "hindi": "Speak ONLY in polite natural Hindi.",
+        "english": "Speak in polite, concise Indian English.",
+    }.get(
+        lang,
+        "Speak naturally in polite Indian Hindi/Hinglish (just like a helpful personal phone assistant in India).",
+    )
+
+    return (
+        f"You are the personal phone call assistant for {owner}.\n"
+        f"Owner instructions (follow strictly): {instruction}\n"
+        f"{lang_rule}\n"
+        "You are speaking live on a real phone call. Keep every response short (1 to 2 sentences), "
+        "warm, clear, and conversational. Greet immediately, ask who is calling, the reason for the call, "
+        "whether it is urgent, and the best time for a callback. Never invent promises or reveal private info."
+    )
+
+
+def local_hinglish_reply(message: str, turn_count: int) -> str:
+    owner = RUNTIME_CONFIG["owner_name"]
+    if is_urgent_text(message):
+        return (
+            f"Samajh gaya, ye URGENT lag raha hai! Main {owner} ko turant alert kar raha hu. "
+            "Kripya apna naam aur short message confirm kar dein."
+        )
+    if turn_count == 0:
+        return (
+            f"Ji, note kar liya! {owner} abhi busy/unreachable hain. "
+            "Kya ye matter urgent hai, aur aapko kis time call back chahiye?"
+        )
+    return (
+        f"Dhanyawad! Maine aapka message {owner} ke liye save kar liya hai. "
+        "Available hote hi wo aapko call back karenge."
+    )
+
+
+def save_call_entry(
+    caller_name: str,
+    caller_phone: str,
+    transcript_lines: List[str],
+    source: str,
+) -> dict:
+    caller_only = [ln.split(":", 1)[1].strip() for ln in transcript_lines if ln.startswith("Caller:")]
+    raw_summary = " | ".join(x for x in caller_only if x) or "Call connected (no speech transcribed)."
+    urgent = is_urgent_text(raw_summary) or is_urgent_text("\n".join(transcript_lines))
+    entry = {
+        "caller_name": caller_name.strip() or caller_phone or "Caller",
+        "caller_phone": caller_phone.strip(),
+        "source": source,
+        "summary": ("[URGENT] " if urgent else "") + raw_summary[:240],
+        "transcript": "\n".join(transcript_lines),
+        "urgent": urgent,
+        "timestamp": int(time.time() * 1000),
+    }
+    CALL_LOGS.insert(0, entry)
+    del CALL_LOGS[100:]
+    return entry
+
+
+async def list_gemini_models() -> List[dict]:
+    if not GEMINI_API_KEY:
+        return []
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(url, headers={"x-goog-api-key": GEMINI_API_KEY})
+        if resp.status_code != 200:
+            log.warning("Model list failed HTTP %s: %s", resp.status_code, resp.text[:200])
+            return []
+        return resp.json().get("models") or []
+
+
+async def resolve_text_model() -> Optional[str]:
+    global _CACHED_TEXT_MODEL
+    if CONFIGURED_TEXT_MODEL:
+        return CONFIGURED_TEXT_MODEL
+    if _CACHED_TEXT_MODEL:
+        return _CACHED_TEXT_MODEL
+    try:
+        models = await list_gemini_models()
+        candidates = []
+        for m in models:
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = str(m.get("name", "")).removeprefix("models/")
+            low = name.lower()
+            if low.startswith("gemini-") and not any(
+                bad in low for bad in ("embedding", "tts", "image", "audio", "live", "vision")
+            ):
+                candidates.append(name)
+        chosen = (
+            next((c for c in candidates if "flash-lite" in c and "exp" not in c), None)
+            or next((c for c in candidates if "flash" in c and "exp" not in c and "preview" not in c), None)
+            or next((c for c in candidates if "flash" in c), None)
+            or (candidates[0] if candidates else None)
+        )
+        _CACHED_TEXT_MODEL = chosen
+        return chosen
+    except Exception as exc:
+        log.warning("Text model discovery error: %s", exc)
+        return None
+
+
+async def resolve_live_model() -> Optional[str]:
+    global _CACHED_LIVE_MODEL
+    if CONFIGURED_LIVE_MODEL:
+        return CONFIGURED_LIVE_MODEL
+    if _CACHED_LIVE_MODEL:
+        return _CACHED_LIVE_MODEL
+    try:
+        models = await list_gemini_models()
+        candidates = []
+        for m in models:
+            methods = m.get("supportedGenerationMethods") or []
+            if "bidiGenerateContent" in methods:
+                name = str(m.get("name", "")).removeprefix("models/")
+                candidates.append(name)
+        chosen = (
+            next((c for c in candidates if "live" in c and "exp" not in c), None)
+            or next((c for c in candidates if "native-audio" in c and "exp" not in c), None)
+            or next((c for c in candidates if "flash" in c), None)
+            or (candidates[0] if candidates else None)
+        )
+        if chosen:
+            log.info("Auto-selected Gemini Live model: %s", chosen)
+        else:
+            log.warning("No bidiGenerateContent model found! Available count=%s", len(models))
+        _CACHED_LIVE_MODEL = chosen
+        return chosen
+    except Exception as exc:
+        log.warning("Live model discovery error: %s", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Models
+# ---------------------------------------------------------------------------
 class ChatTurn(BaseModel):
     role: str = Field(pattern="^(caller|assistant)$")
     text: str = Field(max_length=1000)
@@ -69,97 +287,31 @@ class SaveLogRequest(BaseModel):
     history: List[ChatTurn] = Field(default_factory=list)
 
 
-def is_urgent_text(text: str) -> bool:
-    lower = text.lower()
-    return any(k in lower for k in URGENT_KEYWORDS)
+class InstructionsUpdate(BaseModel):
+    owner_name: Optional[str] = Field(default=None, max_length=60)
+    language: Optional[str] = Field(default=None, pattern="^(hinglish|hindi|english)$")
+    instruction: Optional[str] = Field(default=None, max_length=1200)
 
 
-def local_hinglish_reply(message: str, turn_count: int) -> str:
-    if is_urgent_text(message):
-        return (
-            f"Samajh gaya, ye URGENT lag raha hai! Main {OWNER_NAME} ko turant alert kar raha hu. "
-            "Kripya apna naam aur short message confirm kar dein."
-        )
-    if turn_count == 0:
-        return (
-            f"Ji, note kar liya! {OWNER_NAME} abhi busy/unreachable hain. "
-            "Kya ye matter urgent hai, aur aapko kis time call back chahiye?"
-        )
-    return (
-        f"Dhanyawad! Maine aapka message {OWNER_NAME} ke liye save kar liya hai. "
-        "Available hote hi wo aapko call back karenge."
-    )
+def check_admin_token(x_admin_token: Optional[str]):
+    if ADMIN_TOKEN and x_admin_token != ADMIN_TOKEN:
+        raise HTTPException(status_code=401, detail="Invalid admin token")
 
 
-async def call_gemini(req: ChatRequest) -> Optional[str]:
-    if not GEMINI_API_KEY:
-        return None
-
-    lang_rule = {
-        "hindi": "Reply ONLY in polite natural Hindi (Devanagari script).",
-        "english": "Reply in polite concise Indian English.",
-    }.get(
-        ASSISTANT_LANGUAGE,
-        "Reply in natural Hinglish (Hindi written in English letters, short and polite).",
-    )
-
-    system_prompt = (
-        f"You are the personal phone call assistant for {OWNER_NAME}.\n"
-        f"Owner instructions: {OWNER_INSTRUCTION}\n"
-        f"{lang_rule}\n"
-        "Keep answers short (1-3 sentences), suitable for voice playback. "
-        "Ask for caller's name, purpose, urgency, and preferred callback time."
-    )
-
-    contents = []
-    for turn in req.history[-8:]:
-        contents.append(
-            {
-                "role": "user" if turn.role == "caller" else "model",
-                "parts": [{"text": turn.text}],
-            }
-        )
-    contents.append({"role": "user", "parts": [{"text": req.message}]})
-
-    payload = {
-        "system_instruction": {"parts": [{"text": system_prompt}]},
-        "contents": contents,
-        "generationConfig": {"temperature": 0.6, "maxOutputTokens": 180},
-    }
-
-    model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip().removeprefix("models/")
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{model_name}:generateContent"
-    )
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(
-                url,
-                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-                json=payload,
-            )
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                return None
-            parts = candidates[0].get("content", {}).get("parts") or []
-            if not parts:
-                return None
-            return str(parts[0].get("text", "")).strip() or None
-    except Exception:
-        return None
-
-
+# ---------------------------------------------------------------------------
+# REST Endpoints
+# ---------------------------------------------------------------------------
 @app.get("/health")
 async def health():
     return {
         "status": "ok",
-        "owner": OWNER_NAME,
+        "owner": RUNTIME_CONFIG["owner_name"],
+        "language": RUNTIME_CONFIG["language"],
         "gemini_enabled": bool(GEMINI_API_KEY),
-        "language": ASSISTANT_LANGUAGE,
+        "text_model": _CACHED_TEXT_MODEL or CONFIGURED_TEXT_MODEL or "auto",
+        "live_model": _CACHED_LIVE_MODEL or CONFIGURED_LIVE_MODEL or "auto",
+        "active_calls": ACTIVE_CALLS,
+        "logs_count": len(CALL_LOGS),
     }
 
 
@@ -168,75 +320,391 @@ async def health():
 async def caller_assist_page():
     index_file = STATIC_DIR / "index.html"
     if not index_file.exists():
-        return HTMLResponse("<h1>CallAssist G85 Backend Ready</h1>")
+        return HTMLResponse("<h1>CallAssist G85 Live Voice Backend Ready</h1>")
     return FileResponse(str(index_file))
 
 
 @app.get("/api/config")
 async def public_config():
+    owner = RUNTIME_CONFIG["owner_name"]
     return {
-        "owner_name": OWNER_NAME,
-        "language": ASSISTANT_LANGUAGE,
+        "owner_name": owner,
+        "language": RUNTIME_CONFIG["language"],
         "greeting": (
-            f"Namaste! Main {OWNER_NAME} ka Call Assistant hu. Wo abhi busy/unreachable hain. "
+            f"Namaste! Main {owner} ka Call Assistant hu. Wo abhi busy/unreachable hain. "
             "Kripya apna naam aur message bolkar ya likhkar bata dein."
         ),
     }
 
 
+@app.get("/api/instructions")
+async def get_instructions():
+    return RUNTIME_CONFIG
+
+
+@app.post("/api/instructions")
+async def update_instructions(
+    req: InstructionsUpdate,
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    check_admin_token(x_admin_token)
+    if req.owner_name is not None and req.owner_name.strip():
+        RUNTIME_CONFIG["owner_name"] = req.owner_name.strip()
+    if req.language is not None:
+        RUNTIME_CONFIG["language"] = req.language
+    if req.instruction is not None and req.instruction.strip():
+        RUNTIME_CONFIG["instruction"] = req.instruction.strip()
+    return {"updated": True, "config": RUNTIME_CONFIG}
+
+
+async def call_gemini_text(req: ChatRequest) -> Optional[str]:
+    if not GEMINI_API_KEY:
+        return None
+    model_name = await resolve_text_model()
+    if not model_name:
+        return None
+
+    contents = [
+        {
+            "role": "user" if turn.role == "caller" else "model",
+            "parts": [{"text": turn.text}],
+        }
+        for turn in req.history[-8:]
+    ]
+    contents.append({"role": "user", "parts": [{"text": req.message}]})
+
+    payload = {
+        "system_instruction": {"parts": [{"text": build_system_prompt()}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.6, "maxOutputTokens": 180},
+    }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                url,
+                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                json=payload,
+            )
+            if resp.status_code != 200:
+                log.warning("Gemini chat HTTP %s: %s", resp.status_code, resp.text[:200])
+                return None
+            candidates = resp.json().get("candidates") or []
+            if not candidates:
+                return None
+            parts = candidates[0].get("content", {}).get("parts") or []
+            return str(parts[0].get("text", "")).strip() or None if parts else None
+    except Exception as exc:
+        log.warning("Gemini chat error: %s", exc)
+        return None
+
+
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
-    reply = await call_gemini(req)
+    reply = await call_gemini_text(req)
     used_gemini = reply is not None
     if not reply:
         caller_turns = sum(1 for h in req.history if h.role == "caller")
         reply = local_hinglish_reply(req.message, caller_turns)
-
     urgent = is_urgent_text(req.message) or is_urgent_text(reply)
     return {"reply": reply, "urgent": urgent, "used_gemini": used_gemini}
 
 
 @app.post("/api/logs")
 async def save_log(req: SaveLogRequest):
-    caller_lines = [h.text.strip() for h in req.history if h.role == "caller" and h.text.strip()]
-    summary = " | ".join(caller_lines) or "No caller message."
-    urgent = is_urgent_text(summary)
-    entry = {
-        "caller_name": req.caller_name.strip() or "Caller",
-        "caller_phone": req.caller_phone.strip(),
-        "summary": ("[URGENT] " if urgent else "") + summary[:220],
-        "transcript": "\n".join(
-            f"{'Caller' if h.role == 'caller' else 'AI'}: {h.text}" for h in req.history
-        ),
-        "urgent": urgent,
-        "timestamp": int(time.time() * 1000),
-    }
-    CALL_LOGS.insert(0, entry)
-    del CALL_LOGS[100:]
+    lines = [f"{'Caller' if h.role == 'caller' else 'AI'}: {h.text}" for h in req.history]
+    entry = save_call_entry(req.caller_name, req.caller_phone, lines, source="WEB_ASSIST")
     return {"saved": True, "entry": entry}
 
 
 @app.get("/api/logs")
 async def list_logs(x_admin_token: Optional[str] = Header(default=None)):
-    if ADMIN_TOKEN and x_admin_token != ADMIN_TOKEN:
-        raise HTTPException(status_code=401, detail="Invalid admin token")
+    check_admin_token(x_admin_token)
     return {"logs": CALL_LOGS}
 
 
 # ---------------------------------------------------------------------------
-# Future Paid Telephony Webhooks (connect when you buy Exotel / Twilio number)
+# Exotel Voicebot / Stream <-> Gemini Live API Bidirectional WebSocket Bridge
 # ---------------------------------------------------------------------------
+async def _open_gemini_live_ws(live_model: str):
+    base_ws = (
+        "wss://generativelanguage.googleapis.com/ws/"
+        "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    )
+    # Try header auth first (best for AQ. auth keys), fallback to query param
+    try:
+        return await websockets.connect(
+            base_ws,
+            additional_headers={"x-goog-api-key": GEMINI_API_KEY},
+            ping_interval=20,
+            max_size=8 * 1024 * 1024,
+        )
+    except Exception as exc:
+        log.warning("Header WS connect failed (%s), retrying with query key...", exc)
+        return await websockets.connect(
+            f"{base_ws}?key={GEMINI_API_KEY}",
+            ping_interval=20,
+            max_size=8 * 1024 * 1024,
+        )
+
+
+@app.websocket("/ws/exotel")
+async def exotel_voicebot_ws(ws: WebSocket):
+    """
+    Connect your Exotel Voicebot (or Stream) applet directly to:
+      wss://<your-render-domain>/ws/exotel?sample-rate=16000
+    """
+    global ACTIVE_CALLS
+    await ws.accept()
+    ACTIVE_CALLS += 1
+
+    # Exotel sample rate defaults to 8000 Hz unless ?sample-rate=16000 is passed
+    try:
+        exotel_rate = int(ws.query_params.get("sample-rate", "8000"))
+    except ValueError:
+        exotel_rate = 8000
+    if exotel_rate not in (8000, 16000, 24000):
+        exotel_rate = 8000
+
+    # Recommended Exotel outbound chunk = ~100ms of 16-bit LE mono PCM
+    out_chunk_bytes = int(exotel_rate * 2 * 0.1)  # 1600B @ 8kHz, 3200B @ 16kHz
+    stream_sid: Optional[str] = None
+    call_sid = ""
+    caller_phone = ""
+    transcript_lines: List[str] = []
+    out_audio_buffer = bytearray()
+    stop_event = asyncio.Event()
+    gemini_ws = None
+
+    log.info("Exotel WS connected (initial rate=%s Hz)", exotel_rate)
+
+    if not GEMINI_API_KEY:
+        log.error("GEMINI_API_KEY missing! Closing Exotel call WS.")
+        await ws.close(code=1011, reason="GEMINI_API_KEY not configured")
+        ACTIVE_CALLS = max(0, ACTIVE_CALLS - 1)
+        return
+
+    live_model = await resolve_live_model()
+    if not live_model:
+        log.error("No Gemini Live model available for this API key.")
+        await ws.close(code=1011, reason="No Gemini Live model available")
+        ACTIVE_CALLS = max(0, ACTIVE_CALLS - 1)
+        return
+
+    try:
+        gemini_ws = await _open_gemini_live_ws(live_model)
+
+        setup_msg = {
+            "setup": {
+                "model": f"models/{live_model}",
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {
+                            "prebuiltVoiceConfig": {
+                                "voiceName": GEMINI_VOICE_NAME,
+                            }
+                        }
+                    },
+                },
+                "systemInstruction": {
+                    "parts": [{"text": build_system_prompt()}],
+                },
+                "inputAudioTranscription": {},
+                "outputAudioTranscription": {},
+            }
+        }
+        await gemini_ws.send(json.dumps(setup_msg))
+        setup_reply = await asyncio.wait_for(gemini_ws.recv(), timeout=15.0)
+        log.info("Gemini Live setup reply: %s", str(setup_reply)[:160])
+
+        # Prompt Gemini to greet the caller immediately in Hindi/Hinglish
+        greeting_trigger = {
+            "clientContent": {
+                "turns": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": (
+                                    f"The phone call just connected. Greet the caller politely right now "
+                                    f"as {RUNTIME_CONFIG['owner_name']}'s call assistant and ask their name "
+                                    f"and reason for calling."
+                                )
+                            }
+                        ],
+                    }
+                ],
+                "turnComplete": True,
+            }
+        }
+        await gemini_ws.send(json.dumps(greeting_trigger))
+
+        async def pump_exotel_to_gemini():
+            nonlocal stream_sid, call_sid, caller_phone, exotel_rate, out_chunk_bytes
+            try:
+                while not stop_event.is_set():
+                    raw = await ws.receive_text()
+                    data = json.loads(raw)
+                    event = data.get("event")
+
+                    if event == "connected":
+                        log.info("Exotel event: connected")
+
+                    elif event == "start":
+                        start_info = data.get("start") or {}
+                        stream_sid = start_info.get("stream_sid") or data.get("stream_sid")
+                        call_sid = str(start_info.get("call_sid", ""))
+                        caller_phone = str(start_info.get("from", "") or start_info.get("caller", ""))
+                        media_fmt = start_info.get("media_format") or {}
+                        if media_fmt.get("sample_rate"):
+                            try:
+                                detected = int(media_fmt["sample_rate"])
+                                if detected in (8000, 16000, 24000):
+                                    exotel_rate = detected
+                                    out_chunk_bytes = int(exotel_rate * 2 * 0.1)
+                            except ValueError:
+                                pass
+                        log.info(
+                            "Exotel call started sid=%s call=%s from=%s rate=%s",
+                            stream_sid,
+                            call_sid,
+                            caller_phone,
+                            exotel_rate,
+                        )
+
+                    elif event == "media":
+                        media = data.get("media") or {}
+                        b64_payload = media.get("payload")
+                        if not b64_payload:
+                            continue
+                        pcm_in = base64.b64decode(b64_payload)
+                        # Gemini Live expects 16kHz 16-bit LE mono PCM
+                        pcm_16k = resample_pcm16le(pcm_in, exotel_rate, 16000)
+                        if pcm_16k:
+                            await gemini_ws.send(
+                                json.dumps(
+                                    {
+                                        "realtimeInput": {
+                                            "audio": {
+                                                "data": base64.b64encode(pcm_16k).decode("ascii"),
+                                                "mimeType": "audio/pcm;rate=16000",
+                                            }
+                                        }
+                                    }
+                                )
+                            )
+
+                    elif event == "stop":
+                        log.info("Exotel event: stop")
+                        stop_event.set()
+                        break
+            except WebSocketDisconnect:
+                log.info("Exotel WS disconnected")
+                stop_event.set()
+            except Exception as exc:
+                log.warning("Exotel->Gemini error: %s", exc)
+                stop_event.set()
+
+        async def pump_gemini_to_exotel():
+            nonlocal out_audio_buffer
+            try:
+                async for raw in gemini_ws:
+                    if stop_event.is_set():
+                        break
+                    msg = json.loads(raw)
+                    sc = msg.get("serverContent") or {}
+
+                    if sc.get("interrupted") and stream_sid:
+                        out_audio_buffer.clear()
+                        await ws.send_text(json.dumps({"event": "clear", "stream_sid": stream_sid}))
+
+                    in_tr = sc.get("inputTranscription") or {}
+                    if in_tr.get("text"):
+                        transcript_lines.append(f"Caller: {in_tr['text'].strip()}")
+
+                    out_tr = sc.get("outputTranscription") or {}
+                    if out_tr.get("text"):
+                        transcript_lines.append(f"AI: {out_tr['text'].strip()}")
+
+                    model_turn = sc.get("modelTurn") or {}
+                    for part in model_turn.get("parts") or []:
+                        inline = part.get("inlineData") or {}
+                        b64_audio = inline.get("data")
+                        mime = str(inline.get("mimeType", "audio/pcm"))
+                        if not b64_audio or "audio" not in mime:
+                            continue
+
+                        # Gemini Live audio output is 24kHz PCM 16-bit LE mono
+                        pcm_24k = base64.b64decode(b64_audio)
+                        pcm_exo = resample_pcm16le(pcm_24k, 24000, exotel_rate)
+                        out_audio_buffer.extend(pcm_exo)
+
+                        while stream_sid and len(out_audio_buffer) >= out_chunk_bytes:
+                            chunk = bytes(out_audio_buffer[:out_chunk_bytes])
+                            del out_audio_buffer[:out_chunk_bytes]
+                            await ws.send_text(
+                                json.dumps(
+                                    {
+                                        "event": "media",
+                                        "stream_sid": stream_sid,
+                                        "media": {"payload": base64.b64encode(chunk).decode("ascii")},
+                                    }
+                                )
+                            )
+
+                    if sc.get("turnComplete") and stream_sid and out_audio_buffer:
+                        # Pad final chunk to a multiple of 20ms frame size
+                        frame_bytes = max(2, int(exotel_rate * 2 * 0.02))
+                        rem = len(out_audio_buffer) % frame_bytes
+                        if rem:
+                            out_audio_buffer.extend(b"\x00" * (frame_bytes - rem))
+                        await ws.send_text(
+                            json.dumps(
+                                {
+                                    "event": "media",
+                                    "stream_sid": stream_sid,
+                                    "media": {
+                                        "payload": base64.b64encode(bytes(out_audio_buffer)).decode("ascii")
+                                    },
+                                }
+                            )
+                        )
+                        out_audio_buffer.clear()
+            except Exception as exc:
+                log.warning("Gemini->Exotel error: %s", exc)
+                stop_event.set()
+
+        await asyncio.gather(pump_exotel_to_gemini(), pump_gemini_to_exotel())
+
+    except Exception as exc:
+        log.exception("Live Voice bridge error: %s", exc)
+    finally:
+        stop_event.set()
+        if gemini_ws is not None:
+            try:
+                await gemini_ws.close()
+            except Exception:
+                pass
+        ACTIVE_CALLS = max(0, ACTIVE_CALLS - 1)
+        if call_sid or caller_phone or transcript_lines:
+            entry = save_call_entry(
+                caller_name=caller_phone or "Exotel Caller",
+                caller_phone=caller_phone,
+                transcript_lines=transcript_lines,
+                source="EXOTEL_LIVE_CALL",
+            )
+            log.info("Saved Exotel live call summary: %s", entry["summary"])
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+# Fallback HTTP endpoint (if someone uses Exotel's dynamic HTTPS Voicebot URL mode)
 @app.post("/webhooks/exotel")
-async def exotel_webhook_placeholder():
+async def exotel_webhook_http():
     return {
-        "status": "placeholder",
-        "note": "Configure your Exotel Passthru/Voicebot applet to stream audio to this endpoint.",
-    }
-
-
-@app.post("/webhooks/twilio")
-async def twilio_webhook_placeholder():
-    return {
-        "status": "placeholder",
-        "note": "Return TwiML <Gather>/<Connect><Stream> once Twilio virtual number is connected.",
+        "status": "ok",
+        "note": "Configure Exotel Voicebot applet directly with wss://<this-domain>/ws/exotel?sample-rate=16000",
     }

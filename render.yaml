@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: callassist-g85-backend
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OWNER_NAME
+        value: Anil
+      - key: ASSISTANT_LANGUAGE
+        value: hinglish
+      - key: OWNER_INSTRUCTION
+        value: Main abhi kaam me busy hu. Caller se namaste bol kar unka naam, call karne ka karan, aur zaroori hai ya nahi pooch lo. Bata do ki main thodi der me call back karunga.
+      - key: GEMINI_VOICE_NAME
+        value: Aoede
+      - key: ADMIN_TOKEN
+        generateValue: false
+        sync: false
