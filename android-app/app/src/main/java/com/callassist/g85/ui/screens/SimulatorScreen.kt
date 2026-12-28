@@ -193,8 +193,17 @@ fun SimulatorScreen(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Free Moto G85 Demo (Bina virtual number ke test karein)",
-                        style = MaterialTheme.typography.bodySmall
+                        text = if (!state.lastGeminiError.isNullOrBlank()) {
+                            "Gemini Error: ${state.lastGeminiError}"
+                        } else {
+                            "Free Moto G85 Demo (Bina virtual number ke test karein)"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (!state.lastGeminiError.isNullOrBlank()) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        }
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {

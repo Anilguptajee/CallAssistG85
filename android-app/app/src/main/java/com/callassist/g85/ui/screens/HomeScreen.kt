@@ -43,6 +43,7 @@ import java.util.Locale
 fun HomeScreen(
     config: AssistantConfig,
     records: List<CallRecord>,
+    corePermissionsGranted: Boolean,
     onToggleAssistant: (Boolean) -> Unit,
     onToggleAutoSms: (Boolean) -> Unit,
     onSelectMode: (AssistantMode) -> Unit,
@@ -194,7 +195,13 @@ fun HomeScreen(
             ) {
                 Icon(Icons.Outlined.Security, contentDescription = null)
                 Spacer(modifier = Modifier.padding(horizontal = 4.dp))
-                Text("Call & Notification Permissions Allow Karein")
+                Text(
+                    if (corePermissionsGranted) {
+                        "Call & Notification Permissions Active"
+                    } else {
+                        "Call & Notification Permissions Allow Karein"
+                    }
+                )
             }
         }
 

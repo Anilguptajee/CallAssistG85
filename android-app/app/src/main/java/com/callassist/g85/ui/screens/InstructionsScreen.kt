@@ -31,6 +31,7 @@ import com.callassist.g85.data.AssistantMode
 @Composable
 fun InstructionsScreen(
     config: AssistantConfig,
+    smsPermissionGranted: Boolean,
     onUpdateConfig: ((AssistantConfig) -> AssistantConfig) -> Unit,
     onSelectMode: (AssistantMode) -> Unit,
     onRequestSmsPermission: () -> Unit
@@ -154,7 +155,9 @@ fun InstructionsScreen(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(onClick = onRequestSmsPermission) {
-                        Text("Allow SMS Permission")
+                        Text(
+                            if (smsPermissionGranted) "SMS Permission Active" else "Allow SMS Permission"
+                        )
                     }
                     Button(
                         onClick = {

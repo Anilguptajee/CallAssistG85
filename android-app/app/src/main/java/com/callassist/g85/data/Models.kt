@@ -46,6 +46,7 @@ data class AssistantConfig(
     val autoSmsTemplate: String = "Namaste! Main {name} abhi busy/unreachable hu. Zaroori baat ho to apna message yahan likh dein ya is AI link par baat karein: {link}",
     val webAssistantLink: String = "",
     val geminiApiKey: String = "",
+    val geminiModel: String = "",
     val backendBaseUrl: String = "",
     val virtualForwardNumber: String = "",
     val smsCooldownMinutes: Int = 10,

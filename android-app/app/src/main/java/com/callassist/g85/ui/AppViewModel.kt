@@ -21,6 +21,7 @@ data class SimulatorState(
     val messages: List<ChatMessage> = emptyList(),
     val isThinking: Boolean = false,
     val lastEngineLabel: String = "Free Local Hinglish AI",
+    val lastGeminiError: String? = null,
     val urgentDetected: Boolean = false,
     val callerLabel: String = "Demo Caller"
 )
@@ -38,8 +39,32 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _simulator = MutableStateFlow(SimulatorState())
     val simulator: StateFlow<SimulatorState> = _simulator.asStateFlow()
 
+    private val _geminiTestStatus = MutableStateFlow<String?>(null)
+    val geminiTestStatus: StateFlow<String?> = _geminiTestStatus.asStateFlow()
+
+    private val _isTestingGemini = MutableStateFlow(false)
+    val isTestingGemini: StateFlow<Boolean> = _isTestingGemini.asStateFlow()
+
     init {
         resetSimulator()
+    }
+
+    fun testGeminiKey() {
+        if (_isTestingGemini.value) return
+        _isTestingGemini.value = true
+        _geminiTestStatus.value = "Gemini API check kar rahe hain..."
+        viewModelScope.launch {
+            val res = AssistantEngine.testGeminiConnection(
+                apiKey = _config.value.geminiApiKey,
+                preferredModel = _config.value.geminiModel
+            )
+            _isTestingGemini.value = false
+            _geminiTestStatus.value = if (res.ok) {
+                "SUCCESS: ${res.message}"
+            } else {
+                "ERROR: ${res.message}"
+            }
+        }
     }
 
     fun updateConfig(transform: (AssistantConfig) -> AssistantConfig) {
@@ -109,7 +134,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     messages = it.messages + aiMsg,
                     isThinking = false,
-                    lastEngineLabel = if (result.usedGemini) "Gemini Free API" else "Free Local Hinglish AI",
+                    lastEngineLabel = if (result.usedGemini) {
+                        "Gemini Free API (${result.modelUsed})"
+                    } else {
+                        "Free Local Hinglish AI"
+                    },
+                    lastGeminiError = result.errorDetail,
                     urgentDetected = it.urgentDetected || result.isUrgent
                 )
             }

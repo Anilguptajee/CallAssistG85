@@ -28,6 +28,7 @@ class PrefsStore(context: Context) {
             ) ?: "",
             webAssistantLink = prefs.getString(KEY_WEB_LINK, "") ?: "",
             geminiApiKey = prefs.getString(KEY_GEMINI_KEY, "") ?: "",
+            geminiModel = prefs.getString(KEY_GEMINI_MODEL, "") ?: "",
             backendBaseUrl = prefs.getString(KEY_BACKEND_URL, "") ?: "",
             virtualForwardNumber = prefs.getString(KEY_VIRTUAL_NUM, "") ?: "",
             smsCooldownMinutes = prefs.getInt(KEY_SMS_COOLDOWN, 10),
@@ -46,6 +47,7 @@ class PrefsStore(context: Context) {
             .putString(KEY_SMS_TEMPLATE, config.autoSmsTemplate)
             .putString(KEY_WEB_LINK, config.webAssistantLink)
             .putString(KEY_GEMINI_KEY, config.geminiApiKey)
+            .putString(KEY_GEMINI_MODEL, config.geminiModel)
             .putString(KEY_BACKEND_URL, config.backendBaseUrl)
             .putString(KEY_VIRTUAL_NUM, config.virtualForwardNumber)
             .putInt(KEY_SMS_COOLDOWN, config.smsCooldownMinutes)
@@ -146,6 +148,7 @@ class PrefsStore(context: Context) {
         private const val KEY_SMS_TEMPLATE = "sms_template"
         private const val KEY_WEB_LINK = "web_link"
         private const val KEY_GEMINI_KEY = "gemini_api_key"
+        private const val KEY_GEMINI_MODEL = "gemini_model"
         private const val KEY_BACKEND_URL = "backend_base_url"
         private const val KEY_VIRTUAL_NUM = "virtual_forward_number"
         private const val KEY_SMS_COOLDOWN = "sms_cooldown_minutes"

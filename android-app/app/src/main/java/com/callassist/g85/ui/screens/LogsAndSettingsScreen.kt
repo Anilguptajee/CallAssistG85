@@ -12,7 +12,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -37,6 +39,9 @@ import com.callassist.g85.data.CallRecord
 fun LogsAndSettingsScreen(
     config: AssistantConfig,
     records: List<CallRecord>,
+    geminiTestStatus: String?,
+    isTestingGemini: Boolean,
+    onTestGemini: () -> Unit,
     onUpdateConfig: ((AssistantConfig) -> AssistantConfig) -> Unit,
     onDeleteRecord: (String) -> Unit,
     onClearAll: () -> Unit
@@ -70,11 +75,37 @@ fun LogsAndSettingsScreen(
                     OutlinedTextField(
                         value = config.geminiApiKey,
                         onValueChange = { v -> onUpdateConfig { it.copy(geminiApiKey = v) } },
-                        label = { Text("Gemini API Key (optional, free tier)") },
+                        label = { Text("Gemini API Key (AQ. ya AIza...)") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    OutlinedTextField(
+                        value = config.geminiModel,
+                        onValueChange = { v -> onUpdateConfig { it.copy(geminiModel = v) } },
+                        label = { Text("Model Name (khali = Auto-detect Flash)") },
+                        placeholder = { Text("e.g. gemini-3.8-flash (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = onTestGemini,
+                        enabled = !isTestingGemini && config.geminiApiKey.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isTestingGemini) "Testing..." else "Test Gemini Connection")
+                    }
+                    if (!geminiTestStatus.isNullOrBlank()) {
+                        Text(
+                            text = geminiTestStatus,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (geminiTestStatus.startsWith("SUCCESS")) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                    }
                     OutlinedTextField(
                         value = config.backendBaseUrl,
                         onValueChange = { v -> onUpdateConfig { it.copy(backendBaseUrl = v) } },

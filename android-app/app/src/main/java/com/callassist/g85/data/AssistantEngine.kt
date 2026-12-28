@@ -13,15 +13,26 @@ import java.net.URL
 data class AssistantReplyResult(
     val replyText: String,
     val usedGemini: Boolean,
+    val modelUsed: String = "",
+    val errorDetail: String? = null,
     val isUrgent: Boolean
+)
+
+data class GeminiTestResult(
+    val ok: Boolean,
+    val message: String,
+    val detectedModel: String = ""
 )
 
 /**
  * Dual-mode AI Engine:
- * 1) Free Gemini API mode (when user adds a free API key in Settings)
- * 2) 100% offline/free smart Hindi-Hinglish local assistant (default for Demo/Simulator)
+ * 1) Free Gemini API mode (supports both AQ. auth keys and AIza keys via x-goog-api-key header,
+ *    with automatic live Flash model discovery)
+ * 2) 100% offline/free smart Hindi-Hinglish local assistant (default fallback)
  */
 object AssistantEngine {
+
+    private var cachedAutoModel: String? = null
 
     private val urgentKeywords = listOf(
         "urgent", "emergency", "hospital", "doctor", "accident", "police",
@@ -46,22 +57,79 @@ object AssistantEngine {
         return urgentKeywords.any { lower.contains(it) }
     }
 
+    suspend fun testGeminiConnection(apiKey: String, preferredModel: String): GeminiTestResult {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isBlank()) {
+            return GeminiTestResult(false, "Pehle Gemini API key paste karein.")
+        }
+        return withContext(Dispatchers.IO) {
+            val (model, discoverErr) = resolveModel(cleanKey, preferredModel, forceRefresh = true)
+            if (model == null) {
+                return@withContext GeminiTestResult(
+                    ok = false,
+                    message = discoverErr ?: "Koi active Gemini model nahi mila."
+                )
+            }
+
+            val payload = JSONObject()
+                .put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", "Reply with just: OK"))
+                        )
+                    )
+                )
+                .put("generationConfig", JSONObject().put("maxOutputTokens", 16))
+
+            val (reply, err) = callGenerateContent(cleanKey, model, payload)
+            if (!reply.isNullOrBlank()) {
+                GeminiTestResult(
+                    ok = true,
+                    message = "Connected! Active model: $model",
+                    detectedModel = model
+                )
+            } else {
+                GeminiTestResult(
+                    ok = false,
+                    message = "Model '$model' failed: ${err ?: "Unknown error"}"
+                )
+            }
+        }
+    }
+
     suspend fun generateReply(
         config: AssistantConfig,
         history: List<ChatMessage>,
         latestCallerMessage: String
     ): AssistantReplyResult {
         val urgent = detectUrgency(latestCallerMessage)
+        val cleanKey = config.geminiApiKey.trim()
 
-        if (config.geminiApiKey.isNotBlank()) {
-            val geminiReply = tryGeminiApi(config, history, latestCallerMessage)
+        if (cleanKey.isNotBlank()) {
+            val (geminiReply, modelUsed, errorDetail) = tryGeminiApi(
+                apiKey = cleanKey,
+                preferredModel = config.geminiModel,
+                config = config,
+                history = history,
+                latestCallerMessage = latestCallerMessage
+            )
             if (!geminiReply.isNullOrBlank()) {
                 return AssistantReplyResult(
                     replyText = geminiReply,
                     usedGemini = true,
+                    modelUsed = modelUsed,
                     isUrgent = urgent || detectUrgency(geminiReply)
                 )
             }
+            val localReply = generateLocalHinglishReply(config, history, latestCallerMessage, urgent)
+            return AssistantReplyResult(
+                replyText = localReply,
+                usedGemini = false,
+                errorDetail = errorDetail,
+                isUrgent = urgent
+            )
         }
 
         val localReply = generateLocalHinglishReply(config, history, latestCallerMessage, urgent)
@@ -73,85 +141,184 @@ object AssistantEngine {
     }
 
     private suspend fun tryGeminiApi(
+        apiKey: String,
+        preferredModel: String,
         config: AssistantConfig,
         history: List<ChatMessage>,
         latestCallerMessage: String
-    ): String? = withContext(Dispatchers.IO) {
-        try {
-            val endpoint =
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${config.geminiApiKey.trim()}"
-            val url = URL(endpoint)
+    ): Triple<String?, String, String?> = withContext(Dispatchers.IO) {
+        val (model, discoverErr) = resolveModel(apiKey, preferredModel, forceRefresh = false)
+        if (model == null) {
+            return@withContext Triple(null, "", discoverErr ?: "No Gemini model available")
+        }
+
+        val langRule = when (config.language) {
+            AssistantLanguage.HINDI -> "Reply ONLY in polite natural Hindi (Devanagari script)."
+            AssistantLanguage.ENGLISH -> "Reply in polite, concise Indian English."
+            AssistantLanguage.HINGLISH -> "Reply in friendly, natural Hinglish (Hindi written in English letters, simple & short like a real Indian phone assistant)."
+        }
+
+        val systemPrompt = buildString {
+            appendLine("You are the personal phone call assistant for ${config.ownerName.ifBlank { "the owner" }}.")
+            appendLine("Current status: ${config.activeMode.label}.")
+            appendLine("Owner's instructions (follow strictly): ${config.customInstruction}")
+            appendLine(langRule)
+            appendLine("Keep responses short (1 to 3 sentences), suitable to be spoken aloud on a phone call.")
+            appendLine("Ask for caller's name, purpose, and callback time if not already given.")
+            appendLine("Never invent promises or share private information.")
+        }
+
+        val contents = JSONArray()
+        history.takeLast(8).forEach { msg ->
+            val role = if (msg.isFromCaller) "user" else "model"
+            contents.put(
+                JSONObject()
+                    .put("role", role)
+                    .put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
+            )
+        }
+        contents.put(
+            JSONObject()
+                .put("role", "user")
+                .put("parts", JSONArray().put(JSONObject().put("text", latestCallerMessage)))
+        )
+
+        val payload = JSONObject()
+            .put(
+                "system_instruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+            )
+            .put("contents", contents)
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", 0.6)
+                    .put("maxOutputTokens", 180)
+            )
+
+        val (reply, err) = callGenerateContent(apiKey, model, payload)
+        if (reply == null) {
+            // Clear cached model so next attempt can re-discover if a model was deprecated
+            if (preferredModel.isBlank()) cachedAutoModel = null
+        }
+        Triple(reply, model, err)
+    }
+
+    private fun resolveModel(
+        apiKey: String,
+        preferredModel: String,
+        forceRefresh: Boolean
+    ): Pair<String?, String?> {
+        val cleanPref = preferredModel.trim().removePrefix("models/")
+        if (cleanPref.isNotBlank()) return cleanPref to null
+        if (!forceRefresh && !cachedAutoModel.isNullOrBlank()) return cachedAutoModel to null
+
+        return try {
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                setRequestProperty("x-goog-api-key", apiKey)
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.let { BufferedReader(InputStreamReader(it)).use { r -> r.readText() } }.orEmpty()
+
+            if (code !in 200..299) {
+                val msg = extractApiError(body)
+                return null to "HTTP $code: $msg"
+            }
+
+            val models = JSONObject(body).optJSONArray("models") ?: return null to "Models list empty"
+            val candidates = mutableListOf<String>()
+            for (i in 0 until models.length()) {
+                val m = models.getJSONObject(i)
+                val methods = m.optJSONArray("supportedGenerationMethods") ?: continue
+                var supportsGen = false
+                for (j in 0 until methods.length()) {
+                    if (methods.optString(j) == "generateContent") {
+                        supportsGen = true
+                        break
+                    }
+                }
+                if (!supportsGen) continue
+                val name = m.optString("name").removePrefix("models/")
+                val lower = name.lowercase()
+                if (lower.startsWith("gemini-") &&
+                    !lower.contains("embedding") &&
+                    !lower.contains("tts") &&
+                    !lower.contains("image") &&
+                    !lower.contains("audio") &&
+                    !lower.contains("live") &&
+                    !lower.contains("vision")
+                ) {
+                    candidates.add(name)
+                }
+            }
+
+            if (candidates.isEmpty()) return null to "No generateContent Gemini model found for this key."
+
+            val chosen = candidates.firstOrNull { it.contains("flash-lite") && !it.contains("exp") }
+                ?: candidates.firstOrNull { it.contains("flash") && !it.contains("exp") && !it.contains("preview") && !it.contains("8b") }
+                ?: candidates.firstOrNull { it.contains("flash") && !it.contains("exp") }
+                ?: candidates.first()
+
+            cachedAutoModel = chosen
+            chosen to null
+        } catch (e: Exception) {
+            null to (e.message ?: "Network error while checking Gemini models")
+        }
+    }
+
+    private fun callGenerateContent(
+        apiKey: String,
+        model: String,
+        payload: JSONObject
+    ): Pair<String?, String?> {
+        return try {
+            val cleanModel = model.removePrefix("models/")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10_000
-                readTimeout = 15_000
+                readTimeout = 20_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("x-goog-api-key", apiKey)
             }
-
-            val langRule = when (config.language) {
-                AssistantLanguage.HINDI -> "Reply ONLY in polite natural Hindi (Devanagari script)."
-                AssistantLanguage.ENGLISH -> "Reply in polite, concise Indian English."
-                AssistantLanguage.HINGLISH -> "Reply in friendly, natural Hinglish (Hindi written in English letters, simple & short like a real Indian phone assistant)."
-            }
-
-            val systemPrompt = buildString {
-                appendLine("You are the personal phone call assistant for ${config.ownerName.ifBlank { "the owner" }}.")
-                appendLine("Current status: ${config.activeMode.label}.")
-                appendLine("Owner's instructions (follow strictly): ${config.customInstruction}")
-                appendLine(langRule)
-                appendLine("Keep responses short (1 to 3 sentences), suitable to be spoken aloud on a phone call.")
-                appendLine("Ask for caller's name, purpose, and callback time if not already given.")
-                appendLine("Never invent promises or share private information.")
-            }
-
-            val contents = JSONArray()
-            history.takeLast(8).forEach { msg ->
-                val role = if (msg.isFromCaller) "user" else "model"
-                contents.put(
-                    JSONObject()
-                        .put("role", role)
-                        .put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
-                )
-            }
-            contents.put(
-                JSONObject()
-                    .put("role", "user")
-                    .put("parts", JSONArray().put(JSONObject().put("text", latestCallerMessage)))
-            )
-
-            val payload = JSONObject()
-                .put(
-                    "system_instruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
-                )
-                .put("contents", contents)
-                .put(
-                    "generationConfig",
-                    JSONObject()
-                        .put("temperature", 0.6)
-                        .put("maxOutputTokens", 180)
-                )
 
             OutputStreamWriter(conn.outputStream).use { writer ->
                 writer.write(payload.toString())
             }
 
-            if (conn.responseCode in 200..299) {
-                val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
-                val json = JSONObject(body)
-                val candidates = json.optJSONArray("candidates") ?: return@withContext null
-                if (candidates.length() == 0) return@withContext null
-                val parts = candidates.getJSONObject(0)
-                    .optJSONObject("content")
-                    ?.optJSONArray("parts") ?: return@withContext null
-                if (parts.length() == 0) return@withContext null
-                parts.getJSONObject(0).optString("text").trim()
-            } else {
-                null
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.let { BufferedReader(InputStreamReader(it)).use { r -> r.readText() } }.orEmpty()
+
+            if (code !in 200..299) {
+                return null to "HTTP $code: ${extractApiError(body)}"
             }
+
+            val json = JSONObject(body)
+            val candidates = json.optJSONArray("candidates") ?: return null to "Empty AI response"
+            if (candidates.length() == 0) return null to "No AI candidate returned"
+            val parts = candidates.getJSONObject(0)
+                .optJSONObject("content")
+                ?.optJSONArray("parts") ?: return null to "Empty content parts"
+            if (parts.length() == 0) return null to "No text part"
+            parts.getJSONObject(0).optString("text").trim() to null
+        } catch (e: Exception) {
+            null to (e.message ?: "Network error")
+        }
+    }
+
+    private fun extractApiError(body: String): String {
+        return try {
+            val errObj = JSONObject(body).optJSONObject("error")
+            errObj?.optString("message")?.take(160).orEmpty().ifBlank { body.take(160) }
         } catch (_: Exception) {
-            null
+            body.take(160).ifBlank { "Unknown error" }
         }
     }
 
@@ -194,7 +361,7 @@ object AssistantEngine {
             }
         }
 
-        if (lower.contains("bye") || lower.contains("thank") || lower.contains("dhanyawad") || lower.contains("shukriya") || lower.contains("ok") && callerTurns >= 2) {
+        if (lower.contains("bye") || lower.contains("thank") || lower.contains("dhanyawad") || lower.contains("shukriya") || (lower.contains("ok") && callerTurns >= 2)) {
             return when (config.language) {
                 AssistantLanguage.HINDI ->
                     "धन्यवाद! आपका पूरा संदेश सेव हो गया है। $owner उपलब्ध होते ही आपको कॉल बैक करेंगे। आपका दिन शुभ हो!"

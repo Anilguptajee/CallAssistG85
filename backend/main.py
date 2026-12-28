@@ -127,13 +127,18 @@ async def call_gemini(req: ChatRequest) -> Optional[str]:
         "generationConfig": {"temperature": 0.6, "maxOutputTokens": 180},
     }
 
+    model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip().removeprefix("models/")
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+        f"{model_name}:generateContent"
     )
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(url, json=payload)
+            resp = await client.post(
+                url,
+                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                json=payload,
+            )
             if resp.status_code != 200:
                 return None
             data = resp.json()
