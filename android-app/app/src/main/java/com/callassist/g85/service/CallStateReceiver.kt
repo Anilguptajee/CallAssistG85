@@ -112,6 +112,12 @@ class CallStateReceiver : BroadcastReceiver() {
             title = if (smsSent) "Auto-SMS Sent" else "Missed Call Logged",
             body = "$displayNumber • $summary"
         )
+
+        // Automatically sync the live Exotel AI transcript + caller voice recording
+        // at +35s and +90s while the Render server is still awake!
+        if (config.backendBaseUrl.isNotBlank()) {
+            LiveSyncJobService.scheduleAfterCall(context)
+        }
     }
 
     companion object {
