@@ -1,9 +1,12 @@
 package com.callassist.g85.data
 
+import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -33,7 +36,7 @@ object BackendSyncHelper {
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 15_000
-                readTimeout = 25_000
+                readTimeout = 30_000
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -65,6 +68,8 @@ object BackendSyncHelper {
                         transcript = obj.optString("transcript", ""),
                         isUrgent = obj.optBoolean("urgent", false),
                         smsSent = false,
+                        hasRemoteAudio = obj.optBoolean("has_audio", false),
+                        durationSec = obj.optInt("duration_sec", 0),
                         timestampMillis = ts
                     )
                 )
@@ -73,6 +78,64 @@ object BackendSyncHelper {
         } catch (e: Exception) {
             SyncLogsResult(false, message = "Sync failed: ${e.message ?: "Network error"}")
         }
+    }
+
+    suspend fun downloadCallAudio(
+        context: Context,
+        baseUrl: String,
+        callId: String
+    ): String? = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isBlank() || !cleanBase.startsWith("http") || callId.isBlank()) return@withContext null
+
+        val dir = File(context.filesDir, "recordings")
+        if (!dir.exists()) dir.mkdirs()
+        val safeName = callId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+        val outFile = File(dir, "call_$safeName.wav")
+        if (outFile.exists() && outFile.length() > 44L) {
+            return@withContext outFile.absolutePath
+        }
+
+        try {
+            val url = URL("$cleanBase/api/logs/$callId/audio")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 30_000
+            }
+            if (conn.responseCode !in 200..299) return@withContext null
+
+            conn.inputStream.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (outFile.length() > 44L) outFile.absolutePath else null
+        } catch (_: Exception) {
+            outFile.delete()
+            null
+        }
+    }
+
+    /**
+     * Fetches live logs AND caches caller WAV audio locally onto the Moto G85
+     * so voice + text remain permanently available even after Render sleeps.
+     */
+    suspend fun syncAndCacheAll(context: Context, store: PrefsStore): Pair<SyncLogsResult, List<CallRecord>> {
+        val config = store.loadConfig()
+        val res = fetchLiveLogs(config.backendBaseUrl)
+        if (!res.ok) return res to emptyList()
+
+        val hydrated = res.records.map { rec ->
+            if (rec.hasRemoteAudio) {
+                val localPath = downloadCallAudio(context, config.backendBaseUrl, rec.id)
+                if (!localPath.isNullOrBlank()) rec.copy(audioPath = localPath) else rec
+            } else {
+                rec
+            }
+        }
+        val newlyAdded = store.mergeCallRecordsReturningNew(hydrated)
+        return res to newlyAdded
     }
 
     suspend fun pushInstructions(baseUrl: String, config: AssistantConfig): PushInstructionsResult =

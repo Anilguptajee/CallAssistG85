@@ -74,6 +74,9 @@ class PrefsStore(context: Context) {
                         transcript = obj.optString("transcript", ""),
                         isUrgent = obj.optBoolean("isUrgent", false),
                         smsSent = obj.optBoolean("smsSent", false),
+                        audioPath = obj.optString("audioPath", ""),
+                        hasRemoteAudio = obj.optBoolean("hasRemoteAudio", false),
+                        durationSec = obj.optInt("durationSec", 0),
                         timestampMillis = obj.optLong("timestampMillis", System.currentTimeMillis())
                     )
                 )
@@ -99,13 +102,44 @@ class PrefsStore(context: Context) {
     }
 
     fun mergeCallRecords(incoming: List<CallRecord>): Int {
+        return mergeCallRecordsReturningNew(incoming).size
+    }
+
+    fun mergeCallRecordsReturningNew(incoming: List<CallRecord>): List<CallRecord> {
         val existing = loadCallRecords()
-        val existingIds = existing.map { it.id }.toSet()
-        val newOnes = incoming.filterNot { it.id in existingIds }
-        if (newOnes.isEmpty()) return 0
-        val merged = (newOnes + existing).sortedByDescending { it.timestampMillis }.take(100)
+        val existingById = existing.associateBy { it.id }
+        val newOnes = mutableListOf<CallRecord>()
+        var changed = false
+
+        val updatedExisting = existing.toMutableList()
+        incoming.forEach { rec ->
+            val old = existingById[rec.id]
+            if (old == null) {
+                newOnes.add(rec)
+                changed = true
+            } else if (old.audioPath.isBlank() && rec.audioPath.isNotBlank()) {
+                val idx = updatedExisting.indexOfFirst { it.id == rec.id }
+                if (idx >= 0) {
+                    updatedExisting[idx] = old.copy(
+                        audioPath = rec.audioPath,
+                        hasRemoteAudio = old.hasRemoteAudio || rec.hasRemoteAudio,
+                        durationSec = if (rec.durationSec > 0) rec.durationSec else old.durationSec
+                    )
+                    changed = true
+                }
+            }
+        }
+        if (!changed) return emptyList()
+        val merged = (newOnes + updatedExisting).sortedByDescending { it.timestampMillis }.take(100)
         saveCallRecords(merged)
-        return newOnes.size
+        return newOnes
+    }
+
+    fun updateRecordAudioPath(id: String, audioPath: String) {
+        val updated = loadCallRecords().map { rec ->
+            if (rec.id == id) rec.copy(audioPath = audioPath) else rec
+        }
+        saveCallRecords(updated)
     }
 
     private fun saveCallRecords(records: List<CallRecord>) {
@@ -120,6 +154,9 @@ class PrefsStore(context: Context) {
                 .put("transcript", rec.transcript)
                 .put("isUrgent", rec.isUrgent)
                 .put("smsSent", rec.smsSent)
+                .put("audioPath", rec.audioPath)
+                .put("hasRemoteAudio", rec.hasRemoteAudio)
+                .put("durationSec", rec.durationSec)
                 .put("timestampMillis", rec.timestampMillis)
             arr.put(obj)
         }

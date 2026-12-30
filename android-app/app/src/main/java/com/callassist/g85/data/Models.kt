@@ -83,6 +83,9 @@ data class CallRecord(
     val transcript: String,
     val isUrgent: Boolean = false,
     val smsSent: Boolean = false,
+    val audioPath: String = "",
+    val hasRemoteAudio: Boolean = false,
+    val durationSec: Int = 0,
     val timestampMillis: Long = System.currentTimeMillis()
 )
 
