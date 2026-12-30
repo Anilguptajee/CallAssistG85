@@ -75,7 +75,7 @@ MAX_AUDIO_RECORDINGS = 20
 MAX_PCM_BYTES_PER_CALL = 16000 * 2 * 180  # ~3 min cap at 16kHz 16-bit mono (~5.7 MB)
 ACTIVE_CALLS = 0
 _CACHED_TEXT_MODEL: Optional[str] = None
-_CACHED_LIVE_MODEL: Optional[str] = None
+_CACHED_LIVE_MODEL: Optional[str] = CONFIGURED_LIVE_MODEL or "gemini-live-1"
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +184,44 @@ def append_transcript_chunk(transcript_lines: List[str], speaker: str, chunk: st
         transcript_lines[-1] = f"{transcript_lines[-1]} {clean}"
     else:
         transcript_lines.append(f"{prefix}{clean}")
+
+
+def mix_pcm16le_into(dest: bytearray, offset_bytes: int, src_pcm: bytes, max_bytes: int) -> int:
+    """Mix 16-bit signed LE mono PCM `src_pcm` into `dest` at `offset_bytes` with saturation."""
+    trimmed = len(src_pcm) - (len(src_pcm) % 2)
+    offset = offset_bytes - (offset_bytes % 2)
+    if trimmed < 2 or offset >= max_bytes or offset < 0:
+        return offset
+
+    usable = min(trimmed, max_bytes - offset)
+    usable -= usable % 2
+    if usable < 2:
+        return offset
+
+    end = offset + usable
+    if end > len(dest):
+        dest.extend(b"\x00" * (end - len(dest)))
+
+    dst_arr = array.array("h")
+    dst_arr.frombytes(dest[offset:end])
+    src_arr = array.array("h")
+    src_arr.frombytes(src_pcm[:usable])
+    if sys.byteorder != "little":
+        dst_arr.byteswap()
+        src_arr.byteswap()
+
+    for i in range(len(src_arr)):
+        mixed = dst_arr[i] + src_arr[i]
+        if mixed > 32767:
+            mixed = 32767
+        elif mixed < -32768:
+            mixed = -32768
+        dst_arr[i] = mixed
+
+    if sys.byteorder != "little":
+        dst_arr.byteswap()
+    dest[offset:end] = dst_arr.tobytes()
+    return end
 
 
 def pcm16le_to_wav_bytes(pcm_bytes: bytes, sample_rate: int) -> bytes:
@@ -682,14 +720,18 @@ async def exotel_voicebot_ws(ws: WebSocket):
     call_sid = ""
     caller_phone = ""
     call_started_at = time.time()
+    call_mono_t0 = time.monotonic()
     greeting_sent = False
+    greeting_sent_mono = 0.0
     in_frames = 0
     out_chunks_sent = 0
     out_audio_bytes_rx = 0
     interrupted_count = 0
     first_events_logged = 0
     transcript_lines: List[str] = []
-    caller_pcm_recording = bytearray()
+    mixed_pcm_recording = bytearray()
+    caller_mix_cursor = 0
+    ai_mix_cursor = 0
     out_audio_buffer = bytearray()
     stop_event = asyncio.Event()
     gemini_ws = None
@@ -758,10 +800,11 @@ async def exotel_voicebot_ws(ws: WebSocket):
         log.info("Gemini Live ACTIVE with model: %s", chosen_model)
 
         async def send_greeting_once():
-            nonlocal greeting_sent
+            nonlocal greeting_sent, greeting_sent_mono
             if greeting_sent:
                 return
             greeting_sent = True
+            greeting_sent_mono = time.monotonic()
             greeting_trigger = {
                 "clientContent": {
                     "turns": [
@@ -785,7 +828,7 @@ async def exotel_voicebot_ws(ws: WebSocket):
             log.info("Greeting trigger sent to Gemini Live (stream_sid=%s)", stream_sid)
 
         async def pump_exotel_to_gemini():
-            nonlocal stream_sid, call_sid, caller_phone, exotel_rate, out_chunk_bytes, in_frames
+            nonlocal stream_sid, call_sid, caller_phone, exotel_rate, out_chunk_bytes, in_frames, caller_mix_cursor
             try:
                 while not stop_event.is_set():
                     raw = await ws.receive_text()
@@ -830,10 +873,16 @@ async def exotel_voicebot_ws(ws: WebSocket):
                         # Gemini Live expects 16kHz 16-bit LE mono PCM
                         pcm_16k = resample_pcm16le(pcm_in, exotel_rate, 16000)
                         if pcm_16k:
-                            # Record caller's real voice (capped at ~3 min / 5.7 MB)
-                            if len(caller_pcm_recording) < MAX_PCM_BYTES_PER_CALL:
-                                remaining = MAX_PCM_BYTES_PER_CALL - len(caller_pcm_recording)
-                                caller_pcm_recording.extend(pcm_16k[:remaining])
+                            # Mix caller voice into 2-way recording at real elapsed timestamp
+                            now_off = int((time.monotonic() - call_mono_t0) * 16000) * 2
+                            if abs(now_off - caller_mix_cursor) > 16000:  # >0.5s gap -> resync
+                                caller_mix_cursor = now_off
+                            caller_mix_cursor = mix_pcm16le_into(
+                                mixed_pcm_recording,
+                                caller_mix_cursor,
+                                pcm_16k,
+                                MAX_PCM_BYTES_PER_CALL,
+                            )
                             await gemini_ws.send(
                                 json.dumps(
                                     {
@@ -859,7 +908,7 @@ async def exotel_voicebot_ws(ws: WebSocket):
                 stop_event.set()
 
         async def pump_gemini_to_exotel():
-            nonlocal out_audio_buffer, out_chunks_sent, out_audio_bytes_rx, interrupted_count, first_events_logged
+            nonlocal out_audio_buffer, out_chunks_sent, out_audio_bytes_rx, interrupted_count, first_events_logged, ai_mix_cursor
             try:
                 async for raw in gemini_ws:
                     if stop_event.is_set():
@@ -877,8 +926,12 @@ async def exotel_voicebot_ws(ws: WebSocket):
 
                     if sc.get("interrupted") and stream_sid:
                         interrupted_count += 1
-                        out_audio_buffer.clear()
-                        await ws.send_text(json.dumps({"event": "clear", "stream_sid": stream_sid}))
+                        # Protect the first 1.5s of the initial greeting from false line-noise barge-in
+                        since_greet = time.monotonic() - greeting_sent_mono if greeting_sent_mono else 99.0
+                        if since_greet >= 1.5:
+                            out_audio_buffer.clear()
+                            ai_mix_cursor = int((time.monotonic() - call_mono_t0) * 16000) * 2
+                            await ws.send_text(json.dumps({"event": "clear", "stream_sid": stream_sid}))
 
                     in_tr = sc.get("inputTranscription") or {}
                     if in_tr.get("text"):
@@ -899,6 +952,18 @@ async def exotel_voicebot_ws(ws: WebSocket):
                         # Gemini Live audio output is 24kHz PCM 16-bit LE mono
                         pcm_24k = base64.b64decode(b64_audio)
                         out_audio_bytes_rx += len(pcm_24k)
+                        # Mix AI voice (16kHz) into the same 2-way recording at real call time
+                        pcm_ai_16k = resample_pcm16le(pcm_24k, 24000, 16000)
+                        if pcm_ai_16k:
+                            now_off = int((time.monotonic() - call_mono_t0) * 16000) * 2
+                            if now_off > ai_mix_cursor + 9600:  # new AI turn (>0.3s gap)
+                                ai_mix_cursor = now_off
+                            ai_mix_cursor = mix_pcm16le_into(
+                                mixed_pcm_recording,
+                                ai_mix_cursor,
+                                pcm_ai_16k,
+                                MAX_PCM_BYTES_PER_CALL,
+                            )
                         pcm_exo = resample_pcm16le(pcm_24k, 24000, exotel_rate)
                         out_audio_buffer.extend(pcm_exo)
 
@@ -957,10 +1022,10 @@ async def exotel_voicebot_ws(ws: WebSocket):
             except Exception:
                 pass
         ACTIVE_CALLS = max(0, ACTIVE_CALLS - 1)
-        has_real_content = bool(transcript_lines) or len(caller_pcm_recording) > 3200
+        has_real_content = bool(transcript_lines) or len(mixed_pcm_recording) > 3200
         if has_real_content or (call_sid and caller_phone):
             duration_sec = max(1, int(round(time.time() - call_started_at)))
-            wav_bytes = pcm16le_to_wav_bytes(bytes(caller_pcm_recording), 16000) if caller_pcm_recording else b""
+            wav_bytes = pcm16le_to_wav_bytes(bytes(mixed_pcm_recording), 16000) if mixed_pcm_recording else b""
             entry = save_call_entry(
                 caller_name=caller_phone or "Exotel Caller",
                 caller_phone=caller_phone,
