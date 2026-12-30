@@ -16,12 +16,14 @@ from __future__ import annotations
 import array
 import asyncio
 import base64
+import io
 import json
 import logging
 import os
 import sys
 import time
 import uuid
+import wave
 from pathlib import Path
 from typing import List, Optional
 
@@ -29,7 +31,7 @@ import httpx
 import websockets
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -68,6 +70,9 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 CALL_LOGS: List[dict] = []
+CALL_AUDIO: dict[str, bytes] = {}
+MAX_AUDIO_RECORDINGS = 20
+MAX_PCM_BYTES_PER_CALL = 16000 * 2 * 180  # ~3 min cap at 16kHz 16-bit mono (~5.7 MB)
 ACTIVE_CALLS = 0
 _CACHED_TEXT_MODEL: Optional[str] = None
 _CACHED_LIVE_MODEL: Optional[str] = None
@@ -181,24 +186,50 @@ def append_transcript_chunk(transcript_lines: List[str], speaker: str, chunk: st
         transcript_lines.append(f"{prefix}{clean}")
 
 
+def pcm16le_to_wav_bytes(pcm_bytes: bytes, sample_rate: int) -> bytes:
+    """Wrap raw 16-bit signed LE mono PCM bytes into a standard WAV container."""
+    trimmed = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    if trimmed < 2:
+        return b""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes[:trimmed])
+    return buf.getvalue()
+
+
 def save_call_entry(
     caller_name: str,
     caller_phone: str,
     transcript_lines: List[str],
     source: str,
+    wav_bytes: bytes = b"",
+    duration_sec: int = 0,
 ) -> dict:
     caller_only = [ln.split(":", 1)[1].strip() for ln in transcript_lines if ln.startswith("Caller:")]
     raw_summary = " | ".join(x for x in caller_only if x) or "Call connected (no speech transcribed)."
     # Only evaluate urgency from what the CALLER actually said (avoid AI asking "Kya yeh urgent hai?")
     urgent = is_urgent_text(raw_summary)
+    call_id = str(uuid.uuid4())
+    has_audio = bool(wav_bytes)
+    if has_audio:
+        CALL_AUDIO[call_id] = wav_bytes
+        while len(CALL_AUDIO) > MAX_AUDIO_RECORDINGS:
+            oldest_key = next(iter(CALL_AUDIO))
+            CALL_AUDIO.pop(oldest_key, None)
+
     entry = {
-        "id": str(uuid.uuid4()),
+        "id": call_id,
         "caller_name": caller_name.strip() or caller_phone or "Caller",
         "caller_phone": caller_phone.strip(),
         "source": source,
         "summary": ("[URGENT] " if urgent else "") + raw_summary[:240],
         "transcript": "\n".join(transcript_lines),
         "urgent": urgent,
+        "has_audio": has_audio,
+        "duration_sec": duration_sec,
         "timestamp": int(time.time() * 1000),
     }
     CALL_LOGS.insert(0, entry)
@@ -495,6 +526,19 @@ async def list_logs(x_admin_token: Optional[str] = Header(default=None)):
     return {"logs": CALL_LOGS}
 
 
+@app.get("/api/logs/{call_id}/audio")
+async def get_call_audio(call_id: str, x_admin_token: Optional[str] = Header(default=None)):
+    check_admin_token(x_admin_token)
+    wav_data = CALL_AUDIO.get(call_id)
+    if not wav_data:
+        raise HTTPException(status_code=404, detail="Audio recording not found (may have expired after server restart).")
+    return Response(
+        content=wav_data,
+        media_type="audio/wav",
+        headers={"Content-Disposition": f'inline; filename="call_{call_id}.wav"'},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Exotel Voicebot / Stream <-> Gemini Live API Bidirectional WebSocket Bridge
 # ---------------------------------------------------------------------------
@@ -543,7 +587,9 @@ async def exotel_voicebot_ws(ws: WebSocket):
     stream_sid: Optional[str] = None
     call_sid = ""
     caller_phone = ""
+    call_started_at = time.time()
     transcript_lines: List[str] = []
+    caller_pcm_recording = bytearray()
     out_audio_buffer = bytearray()
     stop_event = asyncio.Event()
     gemini_ws = None
@@ -675,6 +721,10 @@ async def exotel_voicebot_ws(ws: WebSocket):
                         # Gemini Live expects 16kHz 16-bit LE mono PCM
                         pcm_16k = resample_pcm16le(pcm_in, exotel_rate, 16000)
                         if pcm_16k:
+                            # Record caller's real voice (capped at ~3 min / 5.7 MB)
+                            if len(caller_pcm_recording) < MAX_PCM_BYTES_PER_CALL:
+                                remaining = MAX_PCM_BYTES_PER_CALL - len(caller_pcm_recording)
+                                caller_pcm_recording.extend(pcm_16k[:remaining])
                             await gemini_ws.send(
                                 json.dumps(
                                     {
@@ -768,7 +818,13 @@ async def exotel_voicebot_ws(ws: WebSocket):
                 log.warning("Gemini->Exotel error: %s", exc)
                 stop_event.set()
 
-        await asyncio.gather(pump_exotel_to_gemini(), pump_gemini_to_exotel())
+        t_in = asyncio.create_task(pump_exotel_to_gemini())
+        t_out = asyncio.create_task(pump_gemini_to_exotel())
+        done, pending = await asyncio.wait({t_in, t_out}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     except Exception as exc:
         log.exception("Live Voice bridge error: %s", exc)
@@ -780,14 +836,27 @@ async def exotel_voicebot_ws(ws: WebSocket):
             except Exception:
                 pass
         ACTIVE_CALLS = max(0, ACTIVE_CALLS - 1)
-        if call_sid or caller_phone or transcript_lines:
+        has_real_content = bool(transcript_lines) or len(caller_pcm_recording) > 3200
+        if has_real_content or (call_sid and caller_phone):
+            duration_sec = max(1, int(round(time.time() - call_started_at)))
+            wav_bytes = pcm16le_to_wav_bytes(bytes(caller_pcm_recording), 16000) if caller_pcm_recording else b""
             entry = save_call_entry(
                 caller_name=caller_phone or "Exotel Caller",
                 caller_phone=caller_phone,
                 transcript_lines=transcript_lines,
                 source="EXOTEL_LIVE_CALL",
+                wav_bytes=wav_bytes,
+                duration_sec=duration_sec,
             )
-            log.info("Saved Exotel live call summary: %s", entry["summary"])
+            log.info(
+                "Saved Exotel live call summary (id=%s audio=%sB dur=%ss): %s",
+                entry["id"],
+                len(wav_bytes),
+                duration_sec,
+                entry["summary"],
+            )
+        else:
+            log.info("Skipped empty ghost Exotel WS session (no call_sid/speech/audio).")
         try:
             await ws.close()
         except Exception:
