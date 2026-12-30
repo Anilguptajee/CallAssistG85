@@ -58,35 +58,50 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _isPushingInstructions = MutableStateFlow(false)
     val isPushingInstructions: StateFlow<Boolean> = _isPushingInstructions.asStateFlow()
 
+    private var lastAutoSyncMillis = 0L
+
     init {
         resetSimulator()
+        syncLiveCalls(silent = true)
     }
 
-    fun syncLiveCalls() {
+    fun autoSyncIfNeeded() {
+        val now = System.currentTimeMillis()
+        if (now - lastAutoSyncMillis >= 20_000L && _config.value.backendBaseUrl.isNotBlank()) {
+            syncLiveCalls(silent = true)
+        }
+    }
+
+    fun syncLiveCalls(silent: Boolean = false) {
         if (_isCloudSyncing.value) return
+        lastAutoSyncMillis = System.currentTimeMillis()
         _isCloudSyncing.value = true
-        _cloudSyncStatus.value = "Live Exotel calls sync ho rahi hain..."
+        if (!silent) {
+            _cloudSyncStatus.value = "Live Exotel calls + voice sync ho rahi hain..."
+        }
         viewModelScope.launch {
-            val res = BackendSyncHelper.fetchLiveLogs(_config.value.backendBaseUrl)
+            val (res, added) = BackendSyncHelper.syncAndCacheAll(getApplication(), store)
             _isCloudSyncing.value = false
             if (res.ok) {
-                val added = store.mergeCallRecords(res.records)
                 _records.value = store.loadCallRecords()
-                _cloudSyncStatus.value = if (added > 0) {
-                    "SUCCESS: $added nayi live call(s) Inbox me jud gayi!"
-                } else {
-                    "SUCCESS: Inbox up-to-date hai (${res.records.size} server log)."
+                if (!silent || added.isNotEmpty()) {
+                    _cloudSyncStatus.value = if (added.isNotEmpty()) {
+                        "SUCCESS: ${added.size} nayi live call(s) + voice Inbox me save ho gayi!"
+                    } else {
+                        "SUCCESS: Inbox up-to-date hai (${res.records.size} server log)."
+                    }
                 }
-                if (added > 0) {
-                    val newest = res.records.first()
+                if (added.isNotEmpty()) {
+                    val newest = added.first()
+                    val voiceTag = if (newest.audioPath.isNotBlank()) " [Voice Saved]" else ""
                     NotificationHelper.showCallAlert(
                         context = getApplication(),
-                        title = "$added New Live AI Call(s)",
+                        title = "${added.size} New Live AI Call(s)$voiceTag",
                         body = "${newest.callerName}: ${newest.summary}",
                         urgent = newest.isUrgent
                     )
                 }
-            } else {
+            } else if (!silent) {
                 _cloudSyncStatus.value = "ERROR: ${res.message}"
             }
         }

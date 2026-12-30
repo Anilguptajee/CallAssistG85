@@ -65,6 +65,8 @@ fun MainScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 permTick++
+                viewModel.refreshRecords()
+                viewModel.autoSyncIfNeeded()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -100,6 +102,7 @@ fun MainScreen(
     LaunchedEffect(activeTab) {
         if (activeTab == AppTab.HOME || activeTab == AppTab.LOGS) {
             viewModel.refreshRecords()
+            viewModel.autoSyncIfNeeded()
         }
         permTick++
     }
