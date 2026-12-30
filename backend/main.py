@@ -141,15 +141,22 @@ def build_system_prompt() -> str:
     instruction = RUNTIME_CONFIG["instruction"]
 
     lang_rule = {
-        "hindi": "Speak ONLY in polite natural Hindi.",
-        "english": "Speak in polite, concise Indian English.",
+        "hindi": (
+            "Speak ONLY in polite natural Hindi (Devanagari). You are a FEMALE assistant — "
+            "ALWAYS use feminine grammar for yourself: 'बोल रही हूँ', 'सुन रही हूँ', 'समझ गई', "
+            "'बता दूँगी', 'नोट कर रही हूँ' (NEVER 'बोल रहा हूँ' or 'समझ गया')."
+        ),
+        "english": "Speak in polite, concise Indian English as a warm female assistant.",
     }.get(
         lang,
-        "Speak naturally in polite Indian Hindi/Hinglish (just like a helpful personal phone assistant in India).",
+        "Speak naturally in polite Indian Hindi/Hinglish (just like a helpful personal female phone assistant in India). "
+        "CRITICAL GRAMMAR RULE: You are a FEMALE assistant (female voice) — ALWAYS use feminine Hindi/Hinglish grammar "
+        "for yourself: say 'bol rahi hoon' (NEVER 'bol raha hoon'), 'sun rahi hoon', 'samajh gayi' (NEVER 'samajh gaya'), "
+        "'kar rahi hoon', 'note kar rahi hoon', 'bata dungi', 'keh dungi', 'pohcha dungi'.",
     )
 
     return (
-        f"You are the personal phone call assistant for {owner}.\n"
+        f"You are the personal FEMALE phone call assistant for {owner}.\n"
         f"Owner instructions (follow strictly): {instruction}\n"
         f"{lang_rule}\n"
         "You are speaking live on a real phone call. Keep every response short (1 to 2 sentences), "
@@ -162,16 +169,16 @@ def local_hinglish_reply(message: str, turn_count: int) -> str:
     owner = RUNTIME_CONFIG["owner_name"]
     if is_urgent_text(message):
         return (
-            f"Samajh gaya, ye URGENT lag raha hai! Main {owner} ko turant alert kar raha hu. "
+            f"Samajh gayi, ye URGENT lag raha hai! Main {owner} ji ko turant alert kar rahi hoon. "
             "Kripya apna naam aur short message confirm kar dein."
         )
     if turn_count == 0:
         return (
-            f"Ji, note kar liya! {owner} abhi busy/unreachable hain. "
+            f"Ji, note kar liya! {owner} ji abhi busy/unreachable hain. "
             "Kya ye matter urgent hai, aur aapko kis time call back chahiye?"
         )
     return (
-        f"Dhanyawad! Maine aapka message {owner} ke liye save kar liya hai. "
+        f"Dhanyawad! Maine aapka message {owner} ji ke liye save kar liya hai. "
         "Available hote hi wo aapko call back karenge."
     )
 
@@ -486,7 +493,8 @@ async def warm_greeting_cache() -> None:
                                     {
                                         "text": (
                                             f"The phone call just connected. Greet the caller politely right now "
-                                            f"as {RUNTIME_CONFIG['owner_name']}'s call assistant and ask their name "
+                                            f"as {RUNTIME_CONFIG['owner_name']} ji's FEMALE call assistant "
+                                            f"(say 'bol rahi hoon', NEVER 'bol raha hoon') and ask their name "
                                             f"and reason for calling."
                                         )
                                     }
@@ -572,7 +580,7 @@ async def public_config():
         "owner_name": owner,
         "language": RUNTIME_CONFIG["language"],
         "greeting": (
-            f"Namaste! Main {owner} ka Call Assistant hu. Wo abhi busy/unreachable hain. "
+            f"Namaste! Main {owner} ji ki Call Assistant bol rahi hoon. Wo abhi busy/unreachable hain. "
             "Kripya apna naam aur message bolkar ya likhkar bata dein."
         ),
     }
@@ -948,7 +956,7 @@ async def exotel_voicebot_ws(ws: WebSocket):
                                         "parts": [
                                             {
                                                 "text": _GREETING_TRANSCRIPT
-                                                or f"Namaste! Main {RUNTIME_CONFIG['owner_name']} ka assistant bol raha hoon. Aapka naam aur call karne ka karan bata sakte hain?"
+                                                or f"Namaste! Main {RUNTIME_CONFIG['owner_name']} ji ki assistant bol rahi hoon. Aapka naam aur call karne ka karan bata sakte hain?"
                                             }
                                         ],
                                     }
