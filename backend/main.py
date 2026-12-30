@@ -520,6 +520,100 @@ async def save_log(req: SaveLogRequest):
     return {"saved": True, "entry": entry}
 
 
+@app.get("/api/test-live")
+async def test_live_endpoint():
+    """Quick 6-second self-test of Gemini Live audio output (no secrets exposed)."""
+    if not GEMINI_API_KEY:
+        return {"ok": False, "error": "GEMINI_API_KEY missing"}
+    candidates = await resolve_live_model_candidates()
+    ws_test = None
+    chosen = None
+    errors: List[str] = []
+    try:
+        for candidate in candidates[:3]:
+            for api_ver in ("v1beta", "v1alpha"):
+                try:
+                    w = await _open_gemini_live_ws(api_ver)
+                    setup_msg = {
+                        "setup": {
+                            "model": f"models/{candidate}",
+                            "generationConfig": {
+                                "responseModalities": ["AUDIO"],
+                                "speechConfig": {
+                                    "voiceConfig": {
+                                        "prebuiltVoiceConfig": {"voiceName": GEMINI_VOICE_NAME}
+                                    }
+                                },
+                            },
+                            "systemInstruction": {"parts": [{"text": build_system_prompt()}]},
+                            "outputAudioTranscription": {},
+                        }
+                    }
+                    await w.send(json.dumps(setup_msg))
+                    rep = await asyncio.wait_for(w.recv(), timeout=6.0)
+                    if "setupComplete" in str(rep):
+                        ws_test = w
+                        chosen = f"{api_ver}/{candidate}"
+                        break
+                    errors.append(f"{api_ver}/{candidate}: {str(rep)[:120]}")
+                    await w.close()
+                except Exception as exc:
+                    errors.append(f"{api_ver}/{candidate}: {str(exc)[:120]}")
+            if ws_test is not None:
+                break
+        if ws_test is None:
+            return {"ok": False, "error": "No live model accepted setup", "details": errors}
+
+        await ws_test.send(
+            json.dumps(
+                {
+                    "clientContent": {
+                        "turns": [{"role": "user", "parts": [{"text": "Say Namaste in one short sentence."}]}],
+                        "turnComplete": True,
+                    }
+                }
+            )
+        )
+        audio_bytes = 0
+        out_text = []
+        raw_types = []
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            remaining = max(0.5, deadline - time.time())
+            try:
+                raw = await asyncio.wait_for(ws_test.recv(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+            msg = json.loads(raw)
+            if len(raw_types) < 8:
+                raw_types.append(list(msg.keys()))
+            sc = msg.get("serverContent") or {}
+            if (sc.get("outputTranscription") or {}).get("text"):
+                out_text.append(sc["outputTranscription"]["text"])
+            for part in (sc.get("modelTurn") or {}).get("parts") or []:
+                inline = part.get("inlineData") or {}
+                if inline.get("data") and "audio" in str(inline.get("mimeType", "")):
+                    audio_bytes += len(base64.b64decode(inline["data"]))
+            if sc.get("turnComplete"):
+                break
+        return {
+            "ok": audio_bytes > 0,
+            "model": chosen,
+            "audio_bytes_received": audio_bytes,
+            "output_transcript": " ".join(out_text).strip(),
+            "event_keys": raw_types,
+            "errors": errors,
+        }
+    except Exception as exc:
+        return {"ok": False, "model": chosen, "error": str(exc)[:200], "errors": errors}
+    finally:
+        if ws_test is not None:
+            try:
+                await ws_test.close()
+            except Exception:
+                pass
+
+
 @app.get("/api/logs")
 async def list_logs(x_admin_token: Optional[str] = Header(default=None)):
     check_admin_token(x_admin_token)
@@ -588,6 +682,12 @@ async def exotel_voicebot_ws(ws: WebSocket):
     call_sid = ""
     caller_phone = ""
     call_started_at = time.time()
+    greeting_sent = False
+    in_frames = 0
+    out_chunks_sent = 0
+    out_audio_bytes_rx = 0
+    interrupted_count = 0
+    first_events_logged = 0
     transcript_lines: List[str] = []
     caller_pcm_recording = bytearray()
     out_audio_buffer = bytearray()
@@ -657,30 +757,35 @@ async def exotel_voicebot_ws(ws: WebSocket):
             return
         log.info("Gemini Live ACTIVE with model: %s", chosen_model)
 
-        # Prompt Gemini to greet the caller immediately in Hindi/Hinglish
-        greeting_trigger = {
-            "clientContent": {
-                "turns": [
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "text": (
-                                    f"The phone call just connected. Greet the caller politely right now "
-                                    f"as {RUNTIME_CONFIG['owner_name']}'s call assistant and ask their name "
-                                    f"and reason for calling."
-                                )
-                            }
-                        ],
-                    }
-                ],
-                "turnComplete": True,
+        async def send_greeting_once():
+            nonlocal greeting_sent
+            if greeting_sent:
+                return
+            greeting_sent = True
+            greeting_trigger = {
+                "clientContent": {
+                    "turns": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {
+                                    "text": (
+                                        f"The phone call just connected. Greet the caller politely right now "
+                                        f"as {RUNTIME_CONFIG['owner_name']}'s call assistant and ask their name "
+                                        f"and reason for calling."
+                                    )
+                                }
+                            ],
+                        }
+                    ],
+                    "turnComplete": True,
+                }
             }
-        }
-        await gemini_ws.send(json.dumps(greeting_trigger))
+            await gemini_ws.send(json.dumps(greeting_trigger))
+            log.info("Greeting trigger sent to Gemini Live (stream_sid=%s)", stream_sid)
 
         async def pump_exotel_to_gemini():
-            nonlocal stream_sid, call_sid, caller_phone, exotel_rate, out_chunk_bytes
+            nonlocal stream_sid, call_sid, caller_phone, exotel_rate, out_chunk_bytes, in_frames
             try:
                 while not stop_event.is_set():
                     raw = await ws.receive_text()
@@ -711,8 +816,12 @@ async def exotel_voicebot_ws(ws: WebSocket):
                             caller_phone,
                             exotel_rate,
                         )
+                        await send_greeting_once()
 
                     elif event == "media":
+                        in_frames += 1
+                        if not greeting_sent and stream_sid:
+                            await send_greeting_once()
                         media = data.get("media") or {}
                         b64_payload = media.get("payload")
                         if not b64_payload:
@@ -750,15 +859,24 @@ async def exotel_voicebot_ws(ws: WebSocket):
                 stop_event.set()
 
         async def pump_gemini_to_exotel():
-            nonlocal out_audio_buffer
+            nonlocal out_audio_buffer, out_chunks_sent, out_audio_bytes_rx, interrupted_count, first_events_logged
             try:
                 async for raw in gemini_ws:
                     if stop_event.is_set():
                         break
                     msg = json.loads(raw)
                     sc = msg.get("serverContent") or {}
+                    if first_events_logged < 6:
+                        first_events_logged += 1
+                        log.info(
+                            "Gemini evt #%s keys=%s sc_keys=%s",
+                            first_events_logged,
+                            list(msg.keys()),
+                            list(sc.keys()),
+                        )
 
                     if sc.get("interrupted") and stream_sid:
+                        interrupted_count += 1
                         out_audio_buffer.clear()
                         await ws.send_text(json.dumps({"event": "clear", "stream_sid": stream_sid}))
 
@@ -780,6 +898,7 @@ async def exotel_voicebot_ws(ws: WebSocket):
 
                         # Gemini Live audio output is 24kHz PCM 16-bit LE mono
                         pcm_24k = base64.b64decode(b64_audio)
+                        out_audio_bytes_rx += len(pcm_24k)
                         pcm_exo = resample_pcm16le(pcm_24k, 24000, exotel_rate)
                         out_audio_buffer.extend(pcm_exo)
 
@@ -795,6 +914,7 @@ async def exotel_voicebot_ws(ws: WebSocket):
                                     }
                                 )
                             )
+                            out_chunks_sent += 1
 
                     if sc.get("turnComplete") and stream_sid and out_audio_buffer:
                         # Pad final chunk to a multiple of 20ms frame size
@@ -813,6 +933,7 @@ async def exotel_voicebot_ws(ws: WebSocket):
                                 }
                             )
                         )
+                        out_chunks_sent += 1
                         out_audio_buffer.clear()
             except Exception as exc:
                 log.warning("Gemini->Exotel error: %s", exc)
@@ -849,10 +970,14 @@ async def exotel_voicebot_ws(ws: WebSocket):
                 duration_sec=duration_sec,
             )
             log.info(
-                "Saved Exotel live call summary (id=%s audio=%sB dur=%ss): %s",
+                "Saved Exotel live call summary (id=%s audio=%sB dur=%ss in_frames=%s gemini_audio_rx=%sB out_chunks=%s interrupted=%s): %s",
                 entry["id"],
                 len(wav_bytes),
                 duration_sec,
+                in_frames,
+                out_audio_bytes_rx,
+                out_chunks_sent,
+                interrupted_count,
                 entry["summary"],
             )
         else:
