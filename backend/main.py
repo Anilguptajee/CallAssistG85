@@ -76,6 +76,8 @@ MAX_PCM_BYTES_PER_CALL = 16000 * 2 * 180  # ~3 min cap at 16kHz 16-bit mono (~5.
 ACTIVE_CALLS = 0
 _CACHED_TEXT_MODEL: Optional[str] = None
 _CACHED_LIVE_MODEL: Optional[str] = CONFIGURED_LIVE_MODEL or "gemini-live-1"
+_GREETING_PCM_16K: bytes = b""
+_GREETING_TRANSCRIPT: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +444,102 @@ def check_admin_token(x_admin_token: Optional[str]):
 # ---------------------------------------------------------------------------
 # REST Endpoints
 # ---------------------------------------------------------------------------
+async def warm_greeting_cache() -> None:
+    """Pre-synthesizes the greeting audio once via Gemini Live so calls start speaking in <50ms."""
+    global _GREETING_PCM_16K, _GREETING_TRANSCRIPT
+    if not GEMINI_API_KEY:
+        return
+    model = _CACHED_LIVE_MODEL or "gemini-live-1"
+    ws_w = None
+    try:
+        ws_w = await _open_gemini_live_ws("v1beta")
+        await ws_w.send(
+            json.dumps(
+                {
+                    "setup": {
+                        "model": f"models/{model}",
+                        "generationConfig": {
+                            "responseModalities": ["AUDIO"],
+                            "speechConfig": {
+                                "voiceConfig": {
+                                    "prebuiltVoiceConfig": {"voiceName": GEMINI_VOICE_NAME}
+                                }
+                            },
+                        },
+                        "systemInstruction": {"parts": [{"text": build_system_prompt()}]},
+                        "outputAudioTranscription": {},
+                    }
+                }
+            )
+        )
+        rep = await asyncio.wait_for(ws_w.recv(), timeout=8.0)
+        if "setupComplete" not in str(rep):
+            return
+        await ws_w.send(
+            json.dumps(
+                {
+                    "clientContent": {
+                        "turns": [
+                            {
+                                "role": "user",
+                                "parts": [
+                                    {
+                                        "text": (
+                                            f"The phone call just connected. Greet the caller politely right now "
+                                            f"as {RUNTIME_CONFIG['owner_name']}'s call assistant and ask their name "
+                                            f"and reason for calling."
+                                        )
+                                    }
+                                ],
+                            }
+                        ],
+                        "turnComplete": True,
+                    }
+                }
+            )
+        )
+        pcm_24k_buf = bytearray()
+        text_parts: List[str] = []
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            try:
+                raw = await asyncio.wait_for(ws_w.recv(), timeout=max(0.5, deadline - time.time()))
+            except asyncio.TimeoutError:
+                break
+            msg = json.loads(raw)
+            sc = msg.get("serverContent") or {}
+            if (sc.get("outputTranscription") or {}).get("text"):
+                text_parts.append(sc["outputTranscription"]["text"].strip())
+            for part in (sc.get("modelTurn") or {}).get("parts") or []:
+                inline = part.get("inlineData") or {}
+                if inline.get("data") and "audio" in str(inline.get("mimeType", "")):
+                    pcm_24k_buf.extend(base64.b64decode(inline["data"]))
+            if sc.get("turnComplete"):
+                break
+        if pcm_24k_buf:
+            _GREETING_PCM_16K = resample_pcm16le(bytes(pcm_24k_buf), 24000, 16000)
+            _GREETING_TRANSCRIPT = " ".join(p for p in text_parts if p).strip()
+            log.info(
+                "Instant greeting cached! bytes=%s (~%.1fs) text=%s",
+                len(_GREETING_PCM_16K),
+                len(_GREETING_PCM_16K) / 32000.0,
+                _GREETING_TRANSCRIPT[:80],
+            )
+    except Exception as exc:
+        log.warning("Greeting cache warmup failed: %s", exc)
+    finally:
+        if ws_w is not None:
+            try:
+                await ws_w.close()
+            except Exception:
+                pass
+
+
+@app.on_event("startup")
+async def on_startup():
+    asyncio.create_task(warm_greeting_cache())
+
+
 @app.get("/health")
 async def health():
     return {
@@ -451,6 +549,8 @@ async def health():
         "gemini_enabled": bool(GEMINI_API_KEY),
         "text_model": _CACHED_TEXT_MODEL or CONFIGURED_TEXT_MODEL or "auto",
         "live_model": _CACHED_LIVE_MODEL or CONFIGURED_LIVE_MODEL or "auto",
+        "instant_greeting_ready": bool(_GREETING_PCM_16K),
+        "greeting_bytes": len(_GREETING_PCM_16K),
         "active_calls": ACTIVE_CALLS,
         "logs_count": len(CALL_LOGS),
     }
@@ -495,6 +595,7 @@ async def update_instructions(
         RUNTIME_CONFIG["language"] = req.language
     if req.instruction is not None and req.instruction.strip():
         RUNTIME_CONFIG["instruction"] = req.instruction.strip()
+    asyncio.create_task(warm_greeting_cache())
     return {"updated": True, "config": RUNTIME_CONFIG}
 
 
@@ -714,8 +815,8 @@ async def exotel_voicebot_ws(ws: WebSocket):
     if exotel_rate not in (8000, 16000, 24000):
         exotel_rate = 8000
 
-    # Recommended Exotel outbound chunk = ~100ms of 16-bit LE mono PCM
-    out_chunk_bytes = int(exotel_rate * 2 * 0.1)  # 1600B @ 8kHz, 3200B @ 16kHz
+    # Low-latency Exotel outbound chunk = 60ms of 16-bit LE mono PCM (multiple of 20ms frame)
+    out_chunk_bytes = int(exotel_rate * 2 * 0.06)  # 960B @ 8kHz, 1920B @ 16kHz
     stream_sid: Optional[str] = None
     call_sid = ""
     caller_phone = ""
@@ -800,11 +901,66 @@ async def exotel_voicebot_ws(ws: WebSocket):
         log.info("Gemini Live ACTIVE with model: %s", chosen_model)
 
         async def send_greeting_once():
-            nonlocal greeting_sent, greeting_sent_mono
+            nonlocal greeting_sent, greeting_sent_mono, ai_mix_cursor, out_chunks_sent
             if greeting_sent:
                 return
             greeting_sent = True
             greeting_sent_mono = time.monotonic()
+
+            if _GREETING_PCM_16K and stream_sid:
+                # 1) Stream pre-cached greeting IMMEDIATELY (<50ms!) while Gemini stays silent on turn 1
+                pcm_g = resample_pcm16le(_GREETING_PCM_16K, 16000, exotel_rate)
+                frame_bytes = max(2, int(exotel_rate * 2 * 0.02))
+                rem = len(pcm_g) % frame_bytes
+                if rem:
+                    pcm_g += b"\x00" * (frame_bytes - rem)
+                pos = 0
+                while pos < len(pcm_g):
+                    chunk = pcm_g[pos : pos + out_chunk_bytes]
+                    pos += out_chunk_bytes
+                    await ws.send_text(
+                        json.dumps(
+                            {
+                                "event": "media",
+                                "stream_sid": stream_sid,
+                                "media": {"payload": base64.b64encode(chunk).decode("ascii")},
+                            }
+                        )
+                    )
+                    out_chunks_sent += 1
+                now_off = int((time.monotonic() - call_mono_t0) * 16000) * 2
+                ai_mix_cursor = mix_pcm16le_into(
+                    mixed_pcm_recording,
+                    max(ai_mix_cursor, now_off),
+                    _GREETING_PCM_16K,
+                    MAX_PCM_BYTES_PER_CALL,
+                )
+                if _GREETING_TRANSCRIPT:
+                    append_transcript_chunk(transcript_lines, "AI", _GREETING_TRANSCRIPT)
+                # Inform Gemini what was already spoken so it does NOT repeat the greeting!
+                await gemini_ws.send(
+                    json.dumps(
+                        {
+                            "clientContent": {
+                                "turns": [
+                                    {
+                                        "role": "model",
+                                        "parts": [
+                                            {
+                                                "text": _GREETING_TRANSCRIPT
+                                                or f"Namaste! Main {RUNTIME_CONFIG['owner_name']} ka assistant bol raha hoon. Aapka naam aur call karne ka karan bata sakte hain?"
+                                            }
+                                        ],
+                                    }
+                                ],
+                                "turnComplete": False,
+                            }
+                        }
+                    )
+                )
+                log.info("Instant pre-cached greeting streamed (%sB)!", len(pcm_g))
+                return
+
             greeting_trigger = {
                 "clientContent": {
                     "turns": [
@@ -849,7 +1005,7 @@ async def exotel_voicebot_ws(ws: WebSocket):
                                 detected = int(media_fmt["sample_rate"])
                                 if detected in (8000, 16000, 24000):
                                     exotel_rate = detected
-                                    out_chunk_bytes = int(exotel_rate * 2 * 0.1)
+                                    out_chunk_bytes = int(exotel_rate * 2 * 0.06)
                             except ValueError:
                                 pass
                         log.info(
